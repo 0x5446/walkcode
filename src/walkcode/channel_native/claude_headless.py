@@ -231,7 +231,11 @@ class _ClaudePermissionBridge:
                     ),
                     "header": str(question.get("header", "") or ""),
                     "options": options,
-                    "allow_multiple": bool(question.get("multiSelect") or question.get("allow_multiple")),
+                    "allow_multiple": bool(
+                        question.get("multiSelect")
+                        or question.get("allow_multiple")
+                        or question.get("is_multi_select")
+                    ),
                     "allow_other": True,
                 }
             )

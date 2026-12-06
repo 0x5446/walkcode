@@ -56,6 +56,10 @@ class ChannelNativeConfig:
     # to notify-only if the sentinel ever misbehaves in production, without a
     # redeploy/rollback.
     tui_sentinel_enabled: bool = True
+    # Debounce delay (seconds) in `tui_first` gate mode before posting a
+    # Feishu waiting+takeover card after PreToolUse, so auto-approved or fast
+    # terminal-approved tools never spam the channel.
+    tui_prompt_notify_delay: float = 2.5
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "ChannelNativeConfig":
@@ -80,7 +84,7 @@ class ChannelNativeConfig:
         channel = parser(source)
 
         agent = _configured_agent(source)
-        supported_agent_names = ("claude", "codex")
+        supported_agent_names = ("claude", "codex", "antigravity")
         if agent not in supported_agent_names:
             raise ChannelConfigError(f"unknown agent configured: {agent}")
 
@@ -108,6 +112,20 @@ class ChannelNativeConfig:
             tui_hook_fresh_seconds = parsed_fresh
         sentinel_raw = str(source.get("WALKCODE_TUI_SENTINEL_ENABLED") or "").strip().lower()
         tui_sentinel_enabled = sentinel_raw not in {"0", "false", "off", "no"}
+        notify_delay_raw = str(source.get("WALKCODE_TUI_PROMPT_NOTIFY_DELAY") or "").strip()
+        tui_prompt_notify_delay = 2.5
+        if notify_delay_raw:
+            try:
+                parsed_delay = float(notify_delay_raw)
+            except ValueError:
+                raise ChannelConfigError(
+                    f"invalid WALKCODE_TUI_PROMPT_NOTIFY_DELAY: {notify_delay_raw}; must be a non-negative number"
+                )
+            if not math.isfinite(parsed_delay) or parsed_delay < 0:
+                raise ChannelConfigError(
+                    f"invalid WALKCODE_TUI_PROMPT_NOTIFY_DELAY: {notify_delay_raw}; must be a finite non-negative number"
+                )
+            tui_prompt_notify_delay = parsed_delay
         return cls(
             channel=channel,
             agent=agent,
@@ -125,6 +143,7 @@ class ChannelNativeConfig:
             handoff_continue=handoff_continue or "auto",
             tui_hook_fresh_seconds=tui_hook_fresh_seconds,
             tui_sentinel_enabled=tui_sentinel_enabled,
+            tui_prompt_notify_delay=tui_prompt_notify_delay,
         )
 
     @property
@@ -166,6 +185,11 @@ class ChannelNativeE2EGates:
         "codex_app_server": E2EGateSpec(
             name="codex_app_server",
             flag="WALKCODE_E2E_CODEX_APP_SERVER",
+            required_env=("WALKCODE_E2E_CWD",),
+        ),
+        "antigravity_acp": E2EGateSpec(
+            name="antigravity_acp",
+            flag="WALKCODE_E2E_ANTIGRAVITY_ACP",
             required_env=("WALKCODE_E2E_CWD",),
         ),
     }
@@ -225,7 +249,9 @@ def _configured_channel_kind(source: Any) -> str:
 def _configured_agent(source: Any) -> str:
     agent = str(source.get("WALKCODE_AGENT") or "").strip()
     if not agent:
-        raise ChannelConfigError("missing WALKCODE_AGENT; set WALKCODE_AGENT=claude or WALKCODE_AGENT=codex")
+        raise ChannelConfigError(
+            "missing WALKCODE_AGENT; set WALKCODE_AGENT=claude, WALKCODE_AGENT=codex, or WALKCODE_AGENT=antigravity"
+        )
     return _normalize_agent_name(agent)
 
 
@@ -295,9 +321,9 @@ def _configured_agent_options(source: Any) -> dict[str, dict[str, Any]]:
         claude["background_wait_ceiling_seconds"] = ceiling_value
     claude_gate_mode = str(source.get("WALKCODE_CLAUDE_GATE_MODE") or "").strip().lower()
     if claude_gate_mode:
-        if claude_gate_mode not in {"auto", "off", "ask_only"}:
+        if claude_gate_mode not in {"auto", "off", "ask_only", "tui_first"}:
             raise ChannelConfigError(
-                f"invalid WALKCODE_CLAUDE_GATE_MODE: {claude_gate_mode}; use auto, off, or ask_only"
+                f"invalid WALKCODE_CLAUDE_GATE_MODE: {claude_gate_mode}; use auto, off, ask_only, or tui_first"
             )
         claude["gate_mode"] = claude_gate_mode
     claude_gate_timeout = str(source.get("WALKCODE_CLAUDE_GATE_TIMEOUT") or "").strip()
@@ -356,9 +382,69 @@ def _configured_agent_options(source: Any) -> dict[str, dict[str, Any]]:
     # is indistinguishable from an explicit opt-out anyway.
     if _env_bool(source.get("WALKCODE_CODEX_ALLOW_UNRESTRICTED_WITHOUT_ALLOWLIST"), default=False):
         codex["unrestricted_without_allowlist_ok"] = True
+    antigravity: dict[str, Any] = {}
+    agy_cli_path = str(
+        source.get("WALKCODE_ANTIGRAVITY_CLI_PATH") or source.get("WALKCODE_AGY_CLI_PATH") or ""
+    ).strip()
+    if agy_cli_path:
+        antigravity["cli_path"] = str(Path(agy_cli_path).expanduser())
+    agy_mode = str(source.get("WALKCODE_ANTIGRAVITY_MODE") or "").strip().lower()
+    if agy_mode:
+        allowed_agy_modes = {"default", "accept-edits", "auto", "plan"}
+        if agy_mode not in allowed_agy_modes:
+            raise ChannelConfigError(
+                f"invalid WALKCODE_ANTIGRAVITY_MODE: {agy_mode}; "
+                f"use one of {', '.join(sorted(allowed_agy_modes))}"
+            )
+        antigravity["mode"] = agy_mode
+    agy_model = str(source.get("WALKCODE_ANTIGRAVITY_MODEL") or "").strip()
+    if agy_model:
+        antigravity["model"] = agy_model
+    if _env_bool(source.get("WALKCODE_ANTIGRAVITY_SANDBOX"), default=False):
+        antigravity["sandbox"] = True
+    if _env_bool(source.get("WALKCODE_ANTIGRAVITY_DANGEROUSLY_SKIP_PERMISSIONS"), default=False):
+        antigravity["dangerously_skip_permissions"] = True
+    if _env_bool(
+        source.get("WALKCODE_ANTIGRAVITY_ALLOW_UNRESTRICTED_WITHOUT_ALLOWLIST"),
+        default=False,
+    ):
+        antigravity["unrestricted_without_allowlist_ok"] = True
+    agy_app_data_dir = str(source.get("WALKCODE_ANTIGRAVITY_APP_DATA_DIR") or "").strip()
+    if agy_app_data_dir:
+        antigravity["app_data_dir"] = str(Path(agy_app_data_dir).expanduser())
+    agy_gemini_dir = str(source.get("WALKCODE_ANTIGRAVITY_GEMINI_DIR") or "").strip()
+    if agy_gemini_dir:
+        antigravity["gemini_dir"] = str(Path(agy_gemini_dir).expanduser())
+    agy_agent = str(source.get("WALKCODE_ANTIGRAVITY_AGENT") or "").strip()
+    if agy_agent:
+        antigravity["agent"] = agy_agent
+    agy_gate_mode = str(source.get("WALKCODE_ANTIGRAVITY_GATE_MODE") or "").strip().lower()
+    if agy_gate_mode:
+        if agy_gate_mode not in {"auto", "off", "ask_only", "tui_first"}:
+            raise ChannelConfigError(
+                f"invalid WALKCODE_ANTIGRAVITY_GATE_MODE: {agy_gate_mode}; use auto, off, ask_only, or tui_first"
+            )
+        antigravity["gate_mode"] = agy_gate_mode
+    agy_gate_timeout = str(source.get("WALKCODE_ANTIGRAVITY_GATE_TIMEOUT") or "").strip()
+    if agy_gate_timeout:
+        try:
+            agy_timeout_val = float(agy_gate_timeout)
+        except ValueError:
+            agy_timeout_val = 0.0
+        if agy_timeout_val <= 0:
+            raise ChannelConfigError(
+                f"invalid WALKCODE_ANTIGRAVITY_GATE_TIMEOUT: {agy_gate_timeout}; use seconds > 0"
+            )
+        antigravity["gate_timeout"] = agy_timeout_val
+    agy_gate_tools = str(source.get("WALKCODE_ANTIGRAVITY_GATE_TOOLS") or "").strip()
+    if agy_gate_tools:
+        antigravity["gate_tools"] = [
+            tool.strip() for tool in agy_gate_tools.split(",") if tool.strip()
+        ]
     return {
         "claude": claude,
         "codex": codex,
+        "antigravity": antigravity,
     }
 
 
@@ -390,8 +476,8 @@ def _reject_removed_runtime_env(source: Any) -> None:
         "WALKCODE_CHANNELS": "use WALKCODE_CHANNEL=lark",
         "WALKCODE_PRIMARY_CHANNEL": "remove it; one runtime instance has exactly one WALKCODE_CHANNEL",
         "WALKCODE_TRANSPORTS": "remove it; AgentTransport wiring is internal",
-        "WALKCODE_DEFAULT_TRANSPORT": "use WALKCODE_AGENT=claude|codex to bind this bot to one agent",
-        "WALKCODE_DEFAULT_AGENT": "use WALKCODE_AGENT=claude|codex to bind this bot to one agent",
+        "WALKCODE_DEFAULT_TRANSPORT": "use WALKCODE_AGENT=claude|codex|antigravity to bind this bot to one agent",
+        "WALKCODE_DEFAULT_AGENT": "use WALKCODE_AGENT=claude|codex|antigravity to bind this bot to one agent",
     }
     for key, guidance in removed.items():
         if str(source.get(key, "") or "").strip():
@@ -432,6 +518,8 @@ def _normalize_agent_name(value: str) -> str:
         return "claude"
     if normalized in {"codex", "codex-app-server"}:
         return "codex"
+    if normalized in {"antigravity", "agy", "antigravity-acp", "antigravity-cli"}:
+        return "antigravity"
     return value.strip()
 
 
@@ -441,6 +529,8 @@ def _agent_to_transport_kind(agent: str) -> str:
         return "claude_headless"
     if normalized == "codex":
         return "codex_app_server"
+    if normalized == "antigravity":
+        return "antigravity_acp"
     raise ChannelConfigError(f"unknown agent configured: {agent}")
 
 

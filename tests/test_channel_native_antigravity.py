@@ -1,0 +1,1397 @@
+"""Tests for Antigravity CLI (agy) ACP transport, config, and runtime wiring."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from walkcode.channel_native import (
+    _command_is_antigravity_acp_process,
+    _command_is_antigravity_print_process,
+    _command_is_antigravity_tui_process,
+    _command_is_external_tui_process,
+    _terminate_ref_session_id,
+    ActorRef,
+    AgentEventType,
+    AntigravityAcpClient,
+    AntigravityAcpTransport,
+    AuthorizationStore,
+    CapabilityUnsupported,
+    ChannelBinding,
+    ChannelCapabilities,
+    ChannelConfigError,
+    ChannelNativeConfig,
+    ChannelNativeE2EGates,
+    DurableOutbox,
+    FakeChannelAdapter,
+    FakeExternalTuiController,
+    InboundEvent,
+    InteractionStore,
+    LaunchSpec,
+    Orchestrator,
+    ResumeSpec,
+    SessionRegistry,
+    TransportHandle,
+    TransportUnavailable,
+    TurnInput,
+    UNSAFE_ANTIGRAVITY_PERMISSIONS_MESSAGE,
+    agent_session_id,
+    claude_gate,
+)
+from walkcode.channel_native.claude_gate_transport import CLAUDE_GATE_TRANSPORT_KEY, ClaudeGateTransport
+from walkcode.channel_native.tui_hooks import (
+    _antigravity_last_assistant_message,
+    _read_transcript_narration,
+    _transcript_meta_from_payload,
+    _tui_hook_is_walkcode_headless_transport,
+)
+from walkcode.channel_native.antigravity_transport import (
+    _AcpStreamFailure,
+    _antigravity_tool_is_high_risk,
+    _build_acp_command,
+    resolve_antigravity_cli_path,
+)
+from walkcode.channel_native.models import _durable_resume_ref
+from walkcode.channel_native_runtime import (
+    ChannelNativeRuntime,
+    _agent_selector_command,
+    _build_transports,
+    _command_menu,
+    _launchd_service_label,
+    _parse_bot_command,
+)
+
+
+class _FakeAcpClient:
+    """In-memory stand-in for AntigravityAcpClient for deterministic unit tests."""
+
+    def __init__(self) -> None:
+        self.alive = True
+        self.requests: list[tuple[str, dict]] = []
+        self.notifications: list[tuple[str, dict]] = []
+        self.responses: list[tuple[object, dict | None, dict | None]] = []
+        self.queues: dict[str, asyncio.Queue] = {}
+        self.next_req_id = 1
+        self.session_counter = 0
+        self.restarted = 0
+        self.models_payload = {
+            "currentModelId": "gemini-4-neon-high",
+            "availableModels": [
+                {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+                {"modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
+            ],
+        }
+        self.modes_payload = {"currentModeId": "default"}
+        self.config_options_payload = [
+            {
+                "id": "thought_level",
+                "name": "Thinking Level",
+                "currentValue": "high",
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"},
+                    {"value": "xhigh", "name": "Extra"},
+                ],
+            }
+        ]
+        self.prompt_handler = None
+        self.fail_methods: dict[str, str] = {}
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+    def queue_for(self, session_id: str) -> asyncio.Queue:
+        q = self.queues.get(session_id)
+        if q is None:
+            q = asyncio.Queue()
+            self.queues[session_id] = q
+        return q
+
+    def drop_session_queue(self, session_id: str) -> None:
+        self.queues.pop(session_id, None)
+
+    @staticmethod
+    def _unwrap_response(response: dict, *, method: str) -> dict:
+        if "error" in response and response["error"] is not None:
+            err = response["error"]
+            msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+            raise TransportUnavailable(msg)
+        return response.get("result", {})
+
+    async def request(self, method: str, params: dict, *, timeout: float | None = None) -> dict:
+        self.requests.append((method, dict(params)))
+        if method in self.fail_methods:
+            raise TransportUnavailable(self.fail_methods[method])
+        if method == "session/new":
+            self.session_counter += 1
+            sid = f"conv-{self.session_counter}"
+            return {
+                "sessionId": sid,
+                "models": self.models_payload,
+                "modes": self.modes_payload,
+                "configOptions": self.config_options_payload,
+            }
+        if method == "session/resume":
+            return {
+                "sessionId": params["sessionId"],
+                "models": self.models_payload,
+                "modes": self.modes_payload,
+                "configOptions": self.config_options_payload,
+            }
+        if method == "session/set_config_option":
+            return {"configOptions": self.config_options_payload}
+        return {}
+
+    async def start_request(self, method: str, params: dict) -> tuple[int, asyncio.Future]:
+        self.requests.append((method, dict(params)))
+        req_id = self.next_req_id
+        self.next_req_id += 1
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        if self.prompt_handler is not None:
+            self.prompt_handler(req_id, params, fut, self)
+        return req_id, fut
+
+    async def notify(self, method: str, params: dict) -> None:
+        self.notifications.append((method, dict(params)))
+
+    async def respond(self, request_id, *, result=None, error=None) -> None:
+        self.responses.append((request_id, result, error))
+
+    async def restart(self) -> None:
+        self.restarted += 1
+
+
+class AntigravityConfigTests(unittest.TestCase):
+    def _base_env(self, **overrides) -> dict[str, str]:
+        env = {
+            "WALKCODE_PROFILE": "personal",
+            "WALKCODE_CHANNEL": "lark",
+            "WALKCODE_AGENT": "antigravity",
+            "LARK_APP_ID": "cli_test",
+            "LARK_APP_SECRET": "sec_test",
+            "LARK_ALLOWED_CHAT_IDS": "oc_123",
+        }
+        env.update(overrides)
+        return env
+
+    def test_config_accepts_antigravity_and_agy_aliases(self) -> None:
+        for raw in ("antigravity", "agy", "AGY", "antigravity-acp", "antigravity_cli"):
+            cfg = ChannelNativeConfig.from_env(self._base_env(WALKCODE_AGENT=raw))
+            self.assertEqual(cfg.agent, "antigravity")
+            self.assertEqual(cfg.agent_transport_kind, "antigravity_acp")
+            self.assertTrue(cfg.state_path.endswith("personal-antigravity-state.json"))
+            self.assertEqual(
+                _launchd_service_label("lark", cfg.agent, cfg.profile),
+                "com.walkcode.personal-antigravity",
+            )
+
+    def test_config_parses_antigravity_options_and_validates_mode(self) -> None:
+        cfg = ChannelNativeConfig.from_env(
+            self._base_env(
+                WALKCODE_ANTIGRAVITY_CLI_PATH="/usr/local/bin/agy",
+                WALKCODE_ANTIGRAVITY_MODE="auto",
+                WALKCODE_ANTIGRAVITY_MODEL="gemini-4-neon-high",
+                WALKCODE_ANTIGRAVITY_SANDBOX="1",
+                WALKCODE_ANTIGRAVITY_DANGEROUSLY_SKIP_PERMISSIONS="true",
+                WALKCODE_ANTIGRAVITY_APP_DATA_DIR="custom-agy",
+                WALKCODE_ANTIGRAVITY_GEMINI_DIR="/tmp/gem",
+                WALKCODE_ANTIGRAVITY_AGENT="coder",
+            )
+        )
+        opts = cfg.agent_options["antigravity"]
+        self.assertEqual(opts["cli_path"], "/usr/local/bin/agy")
+        self.assertEqual(opts["mode"], "auto")
+        self.assertEqual(opts["model"], "gemini-4-neon-high")
+        self.assertTrue(opts["sandbox"])
+        self.assertTrue(opts["dangerously_skip_permissions"])
+        self.assertEqual(opts["app_data_dir"], "custom-agy")
+        self.assertEqual(opts["gemini_dir"], "/tmp/gem")
+        self.assertEqual(opts["agent"], "coder")
+
+        with self.assertRaises(ChannelConfigError):
+            ChannelNativeConfig.from_env(self._base_env(WALKCODE_ANTIGRAVITY_MODE="bogus"))
+
+    def test_agy_cli_path_alias_is_honored(self) -> None:
+        cfg = ChannelNativeConfig.from_env(
+            self._base_env(WALKCODE_AGY_CLI_PATH="/opt/bin/agy")
+        )
+        self.assertEqual(cfg.agent_options["antigravity"]["cli_path"], "/opt/bin/agy")
+
+    def test_e2e_gate_antigravity_acp(self) -> None:
+        gates = ChannelNativeE2EGates.from_env({})
+        self.assertFalse(gates.evaluate("antigravity_acp").enabled)
+        gates_ok = ChannelNativeE2EGates.from_env(
+            {"WALKCODE_E2E_ANTIGRAVITY_ACP": "1", "WALKCODE_E2E_CWD": "/tmp"}
+        )
+        self.assertTrue(gates_ok.evaluate("antigravity_acp").enabled)
+
+    def test_dangerously_skip_permissions_without_allowlist_is_rejected(self) -> None:
+        env = self._base_env(WALKCODE_ANTIGRAVITY_DANGEROUSLY_SKIP_PERMISSIONS="1")
+        env.pop("LARK_ALLOWED_CHAT_IDS")
+        cfg = ChannelNativeConfig.from_env(env)
+        with mock.patch(
+            "walkcode.channel_native_runtime.resolve_antigravity_cli_path",
+            return_value="/usr/local/bin/agy",
+        ):
+            with self.assertRaises(ChannelConfigError) as ctx:
+                _build_transports(cfg)
+        self.assertEqual(str(ctx.exception), UNSAFE_ANTIGRAVITY_PERMISSIONS_MESSAGE)
+
+        # Opting in explicitly allows startup.
+        env["WALKCODE_ANTIGRAVITY_ALLOW_UNRESTRICTED_WITHOUT_ALLOWLIST"] = "1"
+        cfg_opt = ChannelNativeConfig.from_env(env)
+        with mock.patch(
+            "walkcode.channel_native_runtime.resolve_antigravity_cli_path",
+            return_value="/usr/local/bin/agy",
+        ):
+            transports = _build_transports(cfg_opt)
+        self.assertIsInstance(transports["antigravity_acp"], AntigravityAcpTransport)
+
+    def test_build_acp_command_flags(self) -> None:
+        cmd = _build_acp_command(
+            "/Users/alpha/.local/bin/agy",
+            sandbox=True,
+            dangerously_skip_permissions=True,
+            app_data_dir="alt-agy",
+            gemini_dir="/tmp/.gemini",
+            agent="custom",
+        )
+        self.assertEqual(
+            cmd,
+            (
+                "/Users/alpha/.local/bin/agy",
+                "acp",
+                "--stdio",
+                "--sandbox",
+                "--dangerously-skip-permissions",
+                "--app-data-dir",
+                "alt-agy",
+                "--gemini-dir",
+                "/tmp/.gemini",
+                "--agent",
+                "custom",
+            ),
+        )
+
+    def test_agent_session_id_and_durable_resume_ref(self) -> None:
+        self.assertEqual(
+            agent_session_id("antigravity_acp", {"session_id": "sess-" + "a" * 32, "conversation_id": "conv-99"}),
+            "conv-99",
+        )
+        self.assertEqual(
+            agent_session_id("antigravity_acp", {"session_id": "sess-" + "a" * 32}),
+            "",
+        )
+
+    def test_runtime_command_helpers_for_antigravity(self) -> None:
+        class _Inbound:
+            def __init__(self, text: str):
+                self.text = text
+
+        self.assertEqual(_agent_selector_command(_Inbound("/antigravity hi")), ("antigravity", "hi"))
+        self.assertEqual(_agent_selector_command(_Inbound("/agy hi")), ("antigravity", "hi"))
+        self.assertEqual(_parse_bot_command(_Inbound("/effort medium"), "antigravity"), ("effort", "medium"))
+        self.assertEqual(_parse_bot_command(_Inbound("/clear"), "antigravity"), ("new-thread", ""))
+        self.assertEqual(_parse_bot_command(_Inbound("/new"), "antigravity"), ("new-thread", ""))
+        menu_names = {item["command"] for item in _command_menu("antigravity")}
+        self.assertTrue({"status", "model", "effort", "clear", "new", "compact", "reload"} <= menu_names)
+
+    def test_tool_risk_classification(self) -> None:
+        self.assertFalse(_antigravity_tool_is_high_risk("read_file"))
+        self.assertFalse(_antigravity_tool_is_high_risk("grep_search"))
+        self.assertTrue(_antigravity_tool_is_high_risk("run_command"))
+        self.assertTrue(_antigravity_tool_is_high_risk("write_file"))
+        self.assertTrue(_antigravity_tool_is_high_risk("unknown_mcp_tool"))
+
+
+class AntigravityTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_launch_resume_model_effort_and_turn_streaming(self) -> None:
+        client = _FakeAcpClient()
+        transport = AntigravityAcpTransport(
+            client=client,
+            mode="auto",
+            default_model="gemini-4-neon-low",
+            environment_context="<environment_context>remote</environment_context>",
+        )
+        caps = transport.capabilities()
+        self.assertTrue(caps.structured_input)
+        self.assertTrue(caps.structured_output)
+        self.assertTrue(caps.permission_callback)
+        self.assertFalse(caps.ask_user_question)
+        self.assertTrue(caps.set_model)
+        self.assertTrue(caps.resume_after_complete)
+        self.assertTrue(caps.external_tui_takeover)
+
+        handle = await transport.launch(LaunchSpec(cwd="/tmp/repo", session_id="sess-1"))
+        self.assertEqual(handle.transport_kind, "antigravity_acp")
+        self.assertEqual(handle.ref["conversation_id"], "conv-1")
+        self.assertEqual(handle.model, "gemini-4-neon-low")
+        self.assertTrue(transport.handle_is_live(handle.handle_id))
+        self.assertTrue(transport.handle_supports_reuse(handle.handle_id))
+
+        # session/new carried systemPrompt append and additionalDirectories; followed by set_model & set_mode
+        methods = [m for m, _ in client.requests]
+        self.assertEqual(methods[:3], ["session/new", "session/set_model", "session/set_mode"])
+        new_params = client.requests[0][1]
+        self.assertEqual(
+            new_params["_meta"]["antigravity"]["systemPrompt"]["append"],
+            "<environment_context>remote</environment_context>",
+        )
+        self.assertTrue(new_params["additionalDirectories"])
+
+        # Live models list populated from session/new
+        models = await transport.list_models()
+        self.assertEqual([m["slug"] for m in models], ["gemini-4-neon-high", "gemini-4-neon-low"])
+        self.assertIn("high", models[0]["efforts"])
+
+        # Stream a turn with thought, pre-tool narration, tool lifecycle, usage, and multi-chunk final text
+        def _script_turn(_req_id, params, fut, cli):
+            sid = params["sessionId"]
+            q = cli.queue_for(sid)
+            q.put_nowait({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking..."}}},
+            })
+            q.put_nowait({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Let me check that."}}},
+            })
+            q.put_nowait({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-1",
+                        "name": "run_command",
+                        "status": "in_progress",
+                        "title": "echo hi",
+                        "rawInput": {"CommandLine": "echo hi"},
+                    },
+                },
+            })
+            q.put_nowait({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-1",
+                        "name": "run_command",
+                        "status": "completed",
+                        "title": "echo hi",
+                        "rawInput": {"CommandLine": "echo hi"},
+                    },
+                },
+            })
+            q.put_nowait({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done: "}}},
+            })
+            q.put_nowait({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}}},
+            })
+            q.put_nowait({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 2000, "size": 1048576}},
+            })
+            q.put_nowait({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": sid, "update": {"sessionUpdate": "future_unknown_update"}},
+            })
+            fut.set_result({
+                "jsonrpc": "2.0",
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 1900, "outputTokens": 100, "cachedReadTokens": 500},
+                },
+            })
+
+        client.prompt_handler = _script_turn
+        await transport.submit_turn(handle, TurnInput(text="run echo hi"), "idem-1")
+        stream = await transport.events(handle)
+        events = [ev async for ev in stream]
+
+        types = [ev.type for ev in events]
+        self.assertEqual(
+            types,
+            [
+                AgentEventType.TURN_NARRATION,
+                AgentEventType.TOOL_STARTED,
+                AgentEventType.TOOL_COMPLETED,
+                AgentEventType.TURN_DELTA,
+                AgentEventType.TURN_COMPLETED,
+            ],
+        )
+        self.assertEqual(events[0].payload["text"], "Let me check that.")
+        self.assertEqual(events[1].payload["summary"], "echo hi")
+        self.assertEqual(events[2].payload["summary"], "echo hi")
+        self.assertEqual(events[3].payload["text"], "Done: hi")
+        self.assertEqual(events[4].payload["usage"]["input_tokens"], 1900)
+        self.assertEqual(events[4].payload["usage"]["model_context_window"], 1048576)
+
+        # Effort switching
+        res = await transport.set_effort(handle, "medium")
+        self.assertTrue(res.accepted)
+        self.assertEqual(transport.thread_overrides("conv-1")["effort"], "medium")
+        bad = await transport.set_effort(handle, "turbo")
+        self.assertFalse(bad.accepted)
+
+        # Resume
+        resumed = await transport.resume(
+            ResumeSpec(cwd="/tmp/repo", session_id="sess-1", resume_ref={"conversation_id": "conv-1"})
+        )
+        self.assertEqual(resumed.ref["conversation_id"], "conv-1")
+
+        # Missing conversation id on resume raises CapabilityUnsupported
+        with self.assertRaises(CapabilityUnsupported):
+            await transport.resume(ResumeSpec(cwd="/tmp/repo", session_id="sess-1", resume_ref={}))
+
+        # ask_user_question is unsupported
+        with self.assertRaises(CapabilityUnsupported):
+            await transport.answer_user_question(handle, "rid-1", {})
+
+    async def test_permission_roundtrip_over_acp(self) -> None:
+        client = _FakeAcpClient()
+        transport = AntigravityAcpTransport(client=client)
+        handle = await transport.launch(LaunchSpec(cwd="/tmp/repo", session_id="sess-2"))
+
+        prompt_fut_holder: list[asyncio.Future] = []
+
+        def _script_permission(_req_id, params, fut, cli):
+            sid = params["sessionId"]
+            prompt_fut_holder.append(fut)
+            q = cli.queue_for(sid)
+            q.put_nowait({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-perm-1",
+                        "name": "run_command",
+                        "status": "in_progress",
+                        "title": "rm -rf /tmp/x",
+                        "rawInput": {"CommandLine": "rm -rf /tmp/x"},
+                    },
+                },
+            })
+            q.put_nowait({
+                "jsonrpc": "2.0",
+                "id": "srv-1",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "call-perm-1",
+                        "name": "run_command",
+                        "kind": "execute",
+                        "title": "rm -rf /tmp/x",
+                        "rawInput": {"CommandLine": "rm -rf /tmp/x"},
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "always", "name": "Always Allow", "kind": "allow_always"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                    ],
+                },
+            })
+
+        client.prompt_handler = _script_permission
+        await transport.submit_turn(handle, TurnInput(text="run cmd"), "idem-perm")
+        stream = await transport.events(handle)
+        collected = []
+        async for ev in stream:
+            collected.append(ev)
+            if ev.type == AgentEventType.PERMISSION_REQUESTED:
+                self.assertTrue(ev.payload["high_risk"])
+                self.assertEqual(ev.payload["actions"], ["allow", "always_allow", "deny"])
+                await transport.approve_permission(handle, ev.payload["rid"], {"action": "allow"})
+                # Simulate tool completion + prompt finish after permission response
+                q = client.queue_for("conv-1")
+                q.put_nowait({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "conv-1",
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "call-perm-1",
+                            "name": "run_command",
+                            "status": "completed",
+                            "title": "rm -rf /tmp/x",
+                        },
+                    },
+                })
+                q.put_nowait({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "conv-1",
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "All done."}},
+                    },
+                })
+                prompt_fut_holder[0].set_result({"jsonrpc": "2.0", "result": {"stopReason": "end_turn"}})
+
+        self.assertEqual(
+            client.responses,
+            [("srv-1", {"outcome": {"outcome": "selected", "optionId": "allow"}}, None)],
+        )
+        self.assertIn(AgentEventType.PERMISSION_REQUESTED, [e.type for e in collected])
+        self.assertIn(AgentEventType.TURN_COMPLETED, [e.type for e in collected])
+
+    async def test_stream_failure_emits_session_error_and_marks_handle_dead(self) -> None:
+        client = _FakeAcpClient()
+        transport = AntigravityAcpTransport(client=client)
+        handle = await transport.launch(LaunchSpec(cwd="/tmp/repo", session_id="sess-3"))
+
+        def _crash(_req_id, params, _fut, cli):
+            cli.alive = False
+            cli.queue_for(params["sessionId"]).put_nowait(
+                _AcpStreamFailure(TransportUnavailable("process crashed"), 1)
+            )
+
+        client.prompt_handler = _crash
+        await transport.submit_turn(handle, TurnInput(text="hello"), "idem-crash")
+        events = [ev async for ev in await transport.events(handle)]
+        self.assertEqual([e.type for e in events], [AgentEventType.SESSION_ERROR])
+        self.assertFalse(transport.handle_is_live(handle.handle_id))
+
+    async def test_orchestrator_end_to_end_revival_and_reload(self) -> None:
+        client = _FakeAcpClient()
+
+        def _echo_turn(_req_id, params, fut, cli):
+            sid = params["sessionId"]
+            text = params["prompt"][0]["text"]
+            cli.queue_for(sid).put_nowait({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"Echo: {text}"}},
+                },
+            })
+            fut.set_result({"jsonrpc": "2.0", "result": {"stopReason": "end_turn"}})
+
+        client.prompt_handler = _echo_turn
+        transport = AntigravityAcpTransport(client=client)
+        channel = FakeChannelAdapter(
+            "lark",
+            ChannelCapabilities(editable_message=True, private_callback_ack=True, attachment_download=True),
+        )
+        sessions = SessionRegistry()
+        interactions = InteractionStore()
+        outbox = DurableOutbox()
+        authz = AuthorizationStore()
+        orch = Orchestrator(
+            sessions=sessions,
+            interactions=interactions,
+            outbox=outbox,
+            channels={"lark": channel},
+            transports={"antigravity_acp": transport},
+            authz=authz,
+        )
+        binding = ChannelBinding("lark", "bot", "oc_chat", "omt_1", "om_root")
+        owner = ActorRef("lark", "ou_owner", "Owner")
+        session = await orch.start_session(binding, "antigravity_acp", "/tmp/repo", owner)
+        self.assertEqual(session.model, "gemini-4-neon-high")
+        self.assertEqual(_durable_resume_ref(session)["conversation_id"], "conv-1")
+
+        res1 = await orch.submit_user_input(
+            session.session_id, TurnInput(text="first"), actor=owner, generation=session.generation
+        )
+        self.assertTrue(res1.accepted)
+        self.assertIn("Echo: first", channel.rendered_text())
+
+        # Follow-up reuses live handle without calling session/resume
+        res2 = await orch.submit_user_input(
+            session.session_id, TurnInput(text="second"), actor=owner, generation=session.generation
+        )
+        self.assertTrue(res2.accepted)
+        self.assertIn("Echo: second", channel.rendered_text())
+        self.assertNotIn("session/resume", [m for m, _ in client.requests])
+
+        # /reload restarts backend and stops session with backend_reload; next message revives via session/resume
+        reload_res = await orch.reload_session_backend(session.session_id, actor=owner)
+        self.assertTrue(reload_res.accepted)
+        self.assertEqual(client.restarted, 1)
+        self.assertEqual(session.stop_reason, "backend_reload")
+
+        res3 = await orch.submit_user_input(
+            session.session_id, TurnInput(text="after reload"), actor=owner, generation=session.generation
+        )
+        self.assertTrue(res3.accepted)
+        self.assertIn("session/resume", [m for m, _ in client.requests])
+        self.assertIn("Echo: after reload", channel.rendered_text())
+
+        # /clear via start_new_agent_thread starts a fresh conversation in the same topic
+        new_res = await orch.start_new_agent_thread(session.session_id, actor=owner)
+        self.assertTrue(new_res.accepted)
+        self.assertEqual(session.transport_ref["conversation_id"], "conv-2")
+
+    async def test_real_stdio_client_against_subprocess_acp_server(self) -> None:
+        server_code = textwrap.dedent(
+            """\
+            import json, sys
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                msg = json.loads(line)
+                mid = msg.get("id")
+                method = msg.get("method")
+                params = msg.get("params") or {}
+                if method == "initialize":
+                    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}}), flush=True)
+                elif method == "session/new":
+                    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "subproc-conv-1", "models": {"currentModelId": "gemini-4-neon-high", "availableModels": [{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}]}}}), flush=True)
+                elif method == "session/prompt":
+                    sid = params["sessionId"]
+                    print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello from fake acp"}}}}), flush=True)
+                    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 5}}}), flush=True)
+                elif method == "session/close":
+                    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "fake_acp.py"
+            script.write_text(server_code, encoding="utf-8")
+            client = AntigravityAcpClient(command=(sys.executable, str(script)))
+            transport = AntigravityAcpTransport(client=client)
+            try:
+                handle = await transport.launch(LaunchSpec(cwd=tmp, session_id="sess-subproc"))
+                self.assertEqual(handle.ref["conversation_id"], "subproc-conv-1")
+                await transport.submit_turn(handle, TurnInput(text="ping"), "idem-subproc")
+                events = [ev async for ev in await transport.events(handle)]
+                self.assertEqual([e.type for e in events], [AgentEventType.TURN_DELTA, AgentEventType.TURN_COMPLETED])
+                self.assertEqual(events[0].payload["text"], "hello from fake acp")
+                await transport.shutdown(handle, "test_done")
+            finally:
+                await client.close()
+
+    async def test_runtime_orphan_sweep_settles_antigravity_in_flight_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = str(Path(tmp) / "state.json")
+            config = ChannelNativeConfig.from_env(
+                {
+                    "WALKCODE_PROFILE": "personal",
+                    "WALKCODE_CHANNEL": "lark",
+                    "WALKCODE_AGENT": "antigravity",
+                    "LARK_APP_ID": "cli_test",
+                    "LARK_APP_SECRET": "sec_test",
+                    "LARK_ALLOWED_CHAT_IDS": "oc_1",
+                    "WALKCODE_STATE_PATH": state_path,
+                    "WALKCODE_CWD": tmp,
+                }
+            )
+            client = _FakeAcpClient()
+            transport = AntigravityAcpTransport(client=client)
+            runtime = ChannelNativeRuntime.from_config(
+                config, transports={"antigravity_acp": transport}
+            )
+            binding = ChannelBinding("lark", "bot", "oc_1", "omt_1", "om_root")
+            owner = ActorRef("lark", "ou_1", "User")
+            session = runtime.state.sessions.create_structured_session(
+                session_id="sess-orphan",
+                binding=binding,
+                transport_kind="antigravity_acp",
+                transport_ref={"handle_id": "old-h", "conversation_id": "conv-orphan"},
+                cwd=tmp,
+                owner=owner,
+            )
+            session.lifecycle_state = "ACTIVE"
+            await runtime._settle_orphan_headless_sessions_once()
+            self.assertEqual(session.status, "stopped")
+            self.assertEqual(session.stop_reason, "runtime_restart")
+
+
+class AntigravityTuiParityTests(unittest.IsolatedAsyncioTestCase):
+    def test_process_classifiers_distinguish_tui_acp_print_and_subcommands(self) -> None:
+        self.assertTrue(_command_is_antigravity_acp_process("/Users/alpha/.local/bin/agy acp --stdio"))
+        self.assertFalse(_command_is_antigravity_tui_process("/Users/alpha/.local/bin/agy acp --stdio"))
+        self.assertFalse(_command_is_external_tui_process("/Users/alpha/.local/bin/agy acp --stdio"))
+
+        self.assertTrue(_command_is_antigravity_print_process("agy -p 'hello'"))
+        self.assertTrue(_command_is_antigravity_print_process("agy --print=hello"))
+        self.assertFalse(_command_is_antigravity_tui_process("agy -p 'hello'"))
+
+        self.assertFalse(_command_is_antigravity_tui_process("agy models"))
+        self.assertFalse(_command_is_antigravity_tui_process("agy conversations list"))
+
+        self.assertTrue(_command_is_antigravity_tui_process("/Users/alpha/.local/bin/agy"))
+        self.assertTrue(_command_is_antigravity_tui_process("agy --resume 12345678-1234-1234-1234-123456789abc"))
+        self.assertTrue(_command_is_external_tui_process("/Users/alpha/.local/bin/agy --conversation 12345678-1234-1234-1234-123456789abc"))
+
+        self.assertEqual(
+            _terminate_ref_session_id({"command": "agy --conversation 12345678-1234-1234-1234-123456789abc"}),
+            "12345678-1234-1234-1234-123456789abc",
+        )
+        self.assertEqual(
+            _terminate_ref_session_id({"command": "agy -r 12345678-1234-1234-1234-123456789abc"}),
+            "12345678-1234-1234-1234-123456789abc",
+        )
+
+    def test_gate_config_options_and_output_mapping(self) -> None:
+        cfg = ChannelNativeConfig.from_env(
+            {
+                "WALKCODE_PROFILE": "personal",
+                "WALKCODE_CHANNEL": "lark",
+                "WALKCODE_AGENT": "antigravity",
+                "LARK_APP_ID": "cli_test",
+                "LARK_APP_SECRET": "sec_test",
+                "LARK_ALLOWED_CHAT_IDS": "oc_1",
+                "WALKCODE_ANTIGRAVITY_GATE_MODE": "auto",
+                "WALKCODE_ANTIGRAVITY_GATE_TIMEOUT": "900",
+                "WALKCODE_ANTIGRAVITY_GATE_TOOLS": "run_command,write_file",
+            }
+        )
+        opts = cfg.agent_options["antigravity"]
+        self.assertEqual(opts["gate_mode"], "auto")
+        self.assertEqual(opts["gate_timeout"], 900.0)
+        self.assertEqual(opts["gate_tools"], ["run_command", "write_file"])
+
+        self.assertEqual(
+            claude_gate.antigravity_pre_tool_use_output(
+                claude_gate.KIND_PERMISSION, {"action": "allow"}, {}
+            ),
+            {"decision": "auto_approve"},
+        )
+        self.assertEqual(
+            claude_gate.antigravity_pre_tool_use_output(
+                claude_gate.KIND_PERMISSION, {"action": "deny", "reason": "nope"}, {}
+            ),
+            {"decision": "deny", "reason": "nope"},
+        )
+        self.assertEqual(
+            claude_gate.antigravity_pre_tool_use_output(
+                claude_gate.KIND_PERMISSION, {"action": "pass"}, {}
+            ),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            claude_gate.antigravity_pre_tool_use_output(
+                claude_gate.KIND_PERMISSION,
+                claude_gate.timeout_decision(claude_gate.KIND_PERMISSION),
+                {},
+            ),
+            {
+                "decision": "ask",
+                "reason": "Feishu approval timed out; confirm in terminal.",
+            },
+        )
+
+    def test_antigravity_cli_hook_stdout_contract_and_fail_open(self) -> None:
+        import io
+        import os
+        import types
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest.mock import patch
+
+        from walkcode.channel_native_runtime import _antigravity_hook_default_output, run_native_cli
+
+        self.assertEqual(_antigravity_hook_default_output("PreToolUse"), {"decision": "allow"})
+        self.assertEqual(_antigravity_hook_default_output("Stop"), {"decision": "allow"})
+        self.assertEqual(_antigravity_hook_default_output("SessionStart"), {})
+        self.assertEqual(_antigravity_hook_default_output("PreInvocation"), {})
+        self.assertEqual(_antigravity_hook_default_output("PostToolUse"), {})
+
+        # Missing env / misconfigured WalkCode must fail open on PreToolUse --gate
+        # so Antigravity CLI tool execution is never bricked.
+        args = types.SimpleNamespace(
+            native_command="hook",
+            hook_type="PreToolUse",
+            agent="antigravity",
+            defer=False,
+            gate=True,
+            json=False,
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("sys.stdin", io.StringIO('{"conversationId":"c1","toolCall":{"id":"t1","name":"read_file","args":{}}}')),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                run_native_cli(args)
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(json.loads(stdout.getvalue()), {"decision": "allow"})
+        self.assertIn("channel-native config error", stderr.getvalue())
+
+    def test_transcript_meta_narration_and_last_reply_for_antigravity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp) / "transcript.jsonl"
+            records = [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Fix bug"},
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 1200,
+                    "cache_read_tokens": 800,
+                    "output_tokens": 45,
+                    "content": "Checking the file first.",
+                    "tool_calls": [{"name": "read_file"}],
+                },
+                {"step_index": 2, "source": "MODEL", "type": "GENERIC", "content": "file contents"},
+                {
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 1500,
+                    "cache_read_tokens": 900,
+                    "output_tokens": 60,
+                    "content": "All fixed!",
+                },
+            ]
+            tpath.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+            payload = {"transcriptPath": str(tpath), "modelName": "gemini-4-neon-high"}
+            model, usage = _transcript_meta_from_payload(payload)
+            self.assertEqual(model, "gemini-4-neon-high")
+            self.assertEqual(usage["input_tokens"], 1500)
+            self.assertEqual(usage["cache_read_input_tokens"], 900)
+            self.assertEqual(usage["output_tokens"], 60)
+            self.assertEqual(usage["model_context_window"], 1_048_576)
+            self.assertEqual(_antigravity_last_assistant_message(payload), "All fixed!")
+
+            # Narration reader starts at offset 0 if cursor is established at start of file
+            info = tpath.stat()
+            cursor = (str(tpath), 0, (info.st_dev, info.st_ino), False)
+            _new_cursor, texts = _read_transcript_narration(str(tpath), cursor)
+            self.assertEqual(texts, ["Checking the file first.", "All fixed!"])
+
+    async def test_tui_observation_dedup_takeover_and_pre_tool_gate_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            tpath = Path(tmp) / "transcript.jsonl"
+            tpath.write_text(
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Inspect repo"}) + "\n",
+                encoding="utf-8",
+            )
+            config = ChannelNativeConfig.from_env(
+                {
+                    "WALKCODE_PROFILE": "personal",
+                    "WALKCODE_CHANNEL": "lark",
+                    "WALKCODE_AGENT": "antigravity",
+                    "LARK_APP_ID": "cli_test",
+                    "LARK_APP_SECRET": "sec_test",
+                    "LARK_ALLOWED_CHAT_IDS": "oc_chat_1",
+                    "LARK_ALLOWED_OPEN_IDS": "ou_owner",
+                    "WALKCODE_STATE_PATH": str(state_path),
+                    "WALKCODE_CWD": tmp,
+                }
+            )
+            acp_client = _FakeAcpClient()
+
+            def _echo(_req_id, params, fut, cli):
+                sid = params["sessionId"]
+                text = params["prompt"][0]["text"]
+                cli.queue_for(sid).put_nowait({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": f"ACP reply: {text}"},
+                        },
+                    },
+                })
+                fut.set_result({"jsonrpc": "2.0", "result": {"stopReason": "end_turn"}})
+
+            acp_client.prompt_handler = _echo
+            acp_transport = AntigravityAcpTransport(client=acp_client)
+            gate_transport = ClaudeGateTransport(gate_state_path=state_path)
+            fake_channel = FakeChannelAdapter(
+                "lark",
+                ChannelCapabilities(editable_message=True, private_callback_ack=True, attachment_download=True),
+            )
+            fake_tui_ctrl = FakeExternalTuiController("process")
+            runtime = ChannelNativeRuntime.from_config(
+                config,
+                transports={
+                    "antigravity_acp": acp_transport,
+                    CLAUDE_GATE_TRANSPORT_KEY: gate_transport,
+                },
+                external_tui_controllers={"process": fake_tui_ctrl},
+            )
+            runtime.channels["lark"] = fake_channel
+            runtime.orchestrator.channels["lark"] = fake_channel
+            runtime.outbox_dispatcher.channels["lark"] = fake_channel
+
+            conv_id = "12345678-1234-1234-1234-123456789abc"
+            tui_tree = [{"pid": 43210, "ppid": 1, "lstart": "Sun Dec 06 11:00:00 2026", "command": "/Users/alpha/.local/bin/agy"}]
+
+            # 1. Self-observation guard: hooks from agy acp --stdio are ignored
+            acp_tree = [{"pid": 43211, "ppid": 1, "lstart": "Sun Dec 06 11:00:00 2026", "command": "/Users/alpha/.local/bin/agy acp --stdio"}]
+            self.assertTrue(
+                _tui_hook_is_walkcode_headless_transport(
+                    "antigravity_acp",
+                    {"_walkcode_hook_process_tree_entries": acp_tree},
+                )
+            )
+            ignored = await runtime.process_tui_hook(
+                hook_type="PreInvocation",
+                agent="antigravity",
+                payload={
+                    "conversationId": conv_id,
+                    "invocationNum": 0,
+                    "initialNumSteps": 1,
+                    "lastUserInput": "should ignore",
+                    "cwd": tmp,
+                    "_walkcode_hook_process_tree_entries": acp_tree,
+                },
+            )
+            self.assertEqual(ignored.reason, "internal_headless_hook_ignored")
+
+            # 2. PreInvocation (invocationNum=0) from real TUI creates observed Feishu topic
+            pre_inv_payload = {
+                "conversationId": conv_id,
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "Inspect repo",
+                "modelName": "gemini-4-neon-high",
+                "transcriptPath": str(tpath),
+                "cwd": tmp,
+                "_walkcode_infer_tui_pid": True,
+                "_walkcode_hook_process_tree_entries": tui_tree,
+            }
+            res_create = await runtime.process_tui_hook(
+                hook_type="PreInvocation", agent="antigravity", payload=dict(pre_inv_payload)
+            )
+            self.assertTrue(res_create.accepted)
+            sessions = runtime.state.sessions.list_sessions(channel_kind="lark")
+            self.assertEqual(len(sessions), 1)
+            session = runtime.state.sessions.get(sessions[0].session_id)
+            self.assertEqual(session.transport_kind, "external_tui")
+            self.assertEqual(session.model, "gemini-4-neon-high")
+            self.assertIn("Inspect repo", fake_channel.rendered_text())
+
+            # Duplicate PreInvocation fire is deduplicated
+            res_dup = await runtime.process_tui_hook(
+                hook_type="PreInvocation", agent="antigravity", payload=dict(pre_inv_payload)
+            )
+            self.assertEqual(res_dup.reason, "duplicate_inbound")
+
+            # Mid-turn PreInvocation (invocationNum=1) is ignored
+            mid_payload = {**pre_inv_payload, "invocationNum": 1, "initialNumSteps": 3}
+            res_mid = await runtime.process_tui_hook(
+                hook_type="PreInvocation", agent="antigravity", payload=mid_payload
+            )
+            self.assertEqual(res_mid.reason, "non_observation_hook")
+
+            # 3. PreToolUse + PostToolUse (including error -> failed) mirror tool progress
+            res_tool = await runtime.process_tui_hook(
+                hook_type="PreToolUse",
+                agent="antigravity",
+                payload={
+                    "conversationId": conv_id,
+                    "toolCall": {"id": "tc-99", "name": "run_command", "args": {"CommandLine": "ls -la"}},
+                    "transcriptPath": str(tpath),
+                    "cwd": tmp,
+                    "_walkcode_hook_process_tree_entries": tui_tree,
+                },
+            )
+            self.assertTrue(res_tool.accepted)
+            res_post_err = await runtime.process_tui_hook(
+                hook_type="PostToolUse",
+                agent="antigravity",
+                payload={
+                    "conversationId": conv_id,
+                    "toolCall": {"id": "tc-99", "name": "run_command", "args": {"CommandLine": "ls -la"}},
+                    "error": "exit status 1",
+                    "transcriptPath": str(tpath),
+                    "cwd": tmp,
+                    "_walkcode_hook_process_tree_entries": tui_tree,
+                },
+            )
+            self.assertTrue(res_post_err.accepted)
+
+            # 4. PreToolUse --gate roundtrip via ClaudeGateTransport -> auto_approve
+            claude_gate.touch_heartbeat(state_path)
+            gate_payload = {
+                "conversationId": conv_id,
+                "toolCall": {"id": "gate-tc-1", "name": "run_command", "args": {"CommandLine": "rm -rf /tmp/demo"}},
+                "cwd": tmp,
+                "_walkcode_hook_process_tree_entries": tui_tree,
+            }
+            gate_task = asyncio.create_task(
+                asyncio.to_thread(
+                    runtime.gate_tui_hook,
+                    hook_type="PreToolUse",
+                    payload=gate_payload,
+                    agent="antigravity",
+                )
+            )
+            # Wait for pending file to appear, drain into Feishu card, then approve via orchestrator
+            for _ in range(40):
+                if claude_gate.list_pending(state_path):
+                    break
+                await asyncio.sleep(0.05)
+            self.assertEqual(await runtime.drain_claude_gate_requests(), 1)
+            perm_views = [
+                v["view"]
+                for v in fake_channel.sent_views
+                if v["view"].get("type") == "permission_prompt"
+            ]
+            self.assertEqual(len(perm_views), 1)
+            allow_token = next(
+                btn["token"] for btn in perm_views[0]["actions"] if btn["action"] == "allow"
+            )
+            callback_inbound = InboundEvent(
+                event_id="cb-gate-1",
+                channel_kind="lark",
+                account_id=session.channel_binding.account_id,
+                chat_id=session.channel_binding.chat_id,
+                thread_id=session.channel_binding.thread_id,
+                message_id="om_cb_1",
+                root_message_id=session.channel_binding.root_message_id,
+                sender_id="ou_owner",
+                sender_display="Owner",
+                text="",
+                callback={"token": allow_token},
+            )
+            cb_res = await runtime.orchestrator.handle_inbound_event(
+                callback_inbound, agent_transport_kind="antigravity_acp", cwd=tmp
+            )
+            self.assertTrue(cb_res.accepted)
+            gate_output = await asyncio.wait_for(gate_task, timeout=5.0)
+            self.assertEqual(gate_output, {"decision": "auto_approve"})
+
+            # 5. Stop hook extracts final PLANNER_RESPONSE from transcript.jsonl
+            with tpath.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "model": "gemini-4-neon-high",
+                            "input_tokens": 2000,
+                            "output_tokens": 50,
+                            "content": "Repo looks healthy!",
+                        }
+                    )
+                    + "\n"
+                )
+            res_stop = await runtime.process_tui_hook(
+                hook_type="Stop",
+                agent="antigravity",
+                payload={
+                    "conversationId": conv_id,
+                    "executionNum": 0,
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "transcriptPath": str(tpath),
+                    "cwd": tmp,
+                    "_walkcode_hook_process_tree_entries": tui_tree,
+                },
+            )
+            self.assertTrue(res_stop.accepted)
+            self.assertIn("Repo looks healthy!", fake_channel.rendered_text())
+
+            # 6. Takeover from Feishu: message triggers takeover card -> confirm kills TUI + resumes ACP
+            msg_inbound = InboundEvent(
+                event_id="ev-takeover-msg",
+                channel_kind="lark",
+                account_id=session.channel_binding.account_id,
+                chat_id=session.channel_binding.chat_id,
+                thread_id=session.channel_binding.thread_id,
+                message_id="om_user_2",
+                root_message_id=session.channel_binding.root_message_id,
+                sender_id="ou_owner",
+                sender_display="Owner",
+                text="Continue from Feishu",
+            )
+            blocked_res = await runtime.orchestrator.handle_inbound_event(
+                msg_inbound, agent_transport_kind="antigravity_acp", cwd=tmp
+            )
+            self.assertFalse(blocked_res.accepted)
+            self.assertEqual(blocked_res.reason, "external_tui_readonly")
+
+            takeover_views = [
+                v["view"]
+                for v in fake_channel.sent_views
+                if v["view"].get("type") == "takeover_prompt"
+            ]
+            self.assertEqual(len(takeover_views), 1)
+            takeover_token = next(
+                btn["token"]
+                for btn in takeover_views[0]["actions"]
+                if btn["action"] in {"takeover_and_send", "request_takeover"}
+            )
+            takeover_cb = InboundEvent(
+                event_id="ev-takeover-cb",
+                channel_kind="lark",
+                account_id=session.channel_binding.account_id,
+                chat_id=session.channel_binding.chat_id,
+                thread_id=session.channel_binding.thread_id,
+                message_id="om_cb_2",
+                root_message_id=session.channel_binding.root_message_id,
+                sender_id="ou_owner",
+                sender_display="Owner",
+                text="",
+                callback={"token": takeover_token},
+            )
+            takeover_res = await runtime.orchestrator.handle_inbound_event(
+                takeover_cb, agent_transport_kind="antigravity_acp", cwd=tmp
+            )
+            self.assertTrue(takeover_res.accepted)
+            self.assertEqual(len(fake_tui_ctrl.terminate_calls), 1)
+            self.assertEqual(session.transport_kind, "antigravity_acp")
+            self.assertEqual(session.writer_owner.kind, "orchestrator")
+            self.assertIn("session/resume", [m for m, _ in acp_client.requests])
+            self.assertIn("ACP reply: Continue from Feishu", fake_channel.rendered_text())
+
+            # 7. Handback to terminal: a live `agy --resume <conv_id>` SessionStart reclaims TUI master
+            with mock.patch(
+                "walkcode.channel_native.tui_hooks._probe_process",
+                return_value=mock.Mock(
+                    status="ok",
+                    lstart="Sun Dec 06 11:05:00 2026",
+                    command=f"/Users/alpha/.local/bin/agy --resume {conv_id}",
+                ),
+            ):
+                handback_tree = [
+                    {
+                        "pid": 54321,
+                        "ppid": 1,
+                        "lstart": "Sun Dec 06 11:05:00 2026",
+                        "command": f"/Users/alpha/.local/bin/agy --resume {conv_id}",
+                    }
+                ]
+                res_handback = await runtime.process_tui_hook(
+                    hook_type="SessionStart",
+                    agent="antigravity",
+                    payload={
+                        "conversationId": conv_id,
+                        "cwd": tmp,
+                        "transcriptPath": str(tpath),
+                        "_walkcode_infer_tui_pid": True,
+                        "_walkcode_hook_parent_pid": 54321,
+                        "_walkcode_hook_process_tree_entries": handback_tree,
+                    },
+                )
+            self.assertTrue(res_handback.accepted)
+            self.assertEqual(session.transport_kind, "external_tui")
+            self.assertEqual(session.writer_owner.kind, "external_tui")
+
+    async def test_antigravity_pre_invocation_handback_vs_remnant_sentinel(self) -> None:
+        import time
+
+        from walkcode.channel_native.claude_gate_transport import (
+            CLAUDE_GATE_TRANSPORT_KEY,
+            ClaudeGateTransport,
+        )
+        from walkcode.channel_native_runtime import ChannelNativeRuntime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            tpath = Path(tmp) / "transcript.jsonl"
+            tpath.write_text("", encoding="utf-8")
+            config = ChannelNativeConfig.from_env(
+                {
+                    "WALKCODE_PROFILE": "personal",
+                    "WALKCODE_CHANNEL": "lark",
+                    "WALKCODE_AGENT": "antigravity",
+                    "LARK_APP_ID": "cli_test",
+                    "LARK_APP_SECRET": "sec_test",
+                    "LARK_ALLOWED_CHAT_IDS": "oc_chat_1",
+                    "LARK_ALLOWED_OPEN_IDS": "ou_owner",
+                    "WALKCODE_STATE_PATH": str(state_path),
+                    "WALKCODE_CWD": tmp,
+                }
+            )
+            acp_client = _FakeAcpClient()
+            acp_transport = AntigravityAcpTransport(client=acp_client)
+            gate_transport = ClaudeGateTransport(gate_state_path=state_path)
+            fake_channel = FakeChannelAdapter(
+                "lark",
+                ChannelCapabilities(editable_message=True, private_callback_ack=True, attachment_download=True),
+            )
+            fake_tui_ctrl = FakeExternalTuiController("process")
+            runtime = ChannelNativeRuntime.from_config(
+                config,
+                transports={
+                    "antigravity_acp": acp_transport,
+                    CLAUDE_GATE_TRANSPORT_KEY: gate_transport,
+                },
+                external_tui_controllers={"process": fake_tui_ctrl},
+            )
+            runtime.channels["lark"] = fake_channel
+            runtime.orchestrator.channels["lark"] = fake_channel
+            runtime.outbox_dispatcher.channels["lark"] = fake_channel
+
+            conv_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            now = time.time()
+            # Create a channel-owned session (acquired at `now - 60`)
+            binding = ChannelBinding(
+                channel_kind="lark",
+                account_id="bot",
+                chat_id="oc_chat_1",
+                thread_id="om_root_1",
+                root_message_id="om_root_1",
+            )
+            session = runtime.state.sessions.create_structured_session(
+                transport_kind="antigravity_acp",
+                transport_ref={"conversation_id": conv_id, "session_id": conv_id, "cwd": tmp},
+                cwd=tmp,
+                binding=binding,
+                owner=ActorRef(channel_kind="lark", actor_id="ou_owner", display_name="Owner"),
+            )
+            session.writer_owner.acquired_at = now - 60.0
+            old_lstart = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(now - 300.0))
+            session.writer_owner.external_ref = {
+                "superseded_tui": {"pid": 61111, "lstart": old_lstart}
+            }
+
+            # 1. Exact pre-takeover remnant (pid 61111 matches superseded_tui) -> sentinel kills it
+            remnant_tree = [
+                {
+                    "pid": 61111,
+                    "ppid": 1,
+                    "lstart": old_lstart,
+                    "command": f"/Users/alpha/.local/bin/agy --conversation={conv_id}",
+                }
+            ]
+            with mock.patch.object(
+                runtime,
+                "_sentinel_process_controller",
+                return_value=fake_tui_ctrl,
+            ):
+                res_remnant = await runtime.process_tui_hook(
+                    hook_type="PreInvocation",
+                    agent="antigravity",
+                    payload={
+                        "conversationId": conv_id,
+                        "invocationNum": 0,
+                        "initialNumSteps": 10,
+                        "lastUserInput": "Accidental input in old window",
+                        "cwd": tmp,
+                        "transcriptPath": str(tpath),
+                        "_walkcode_infer_tui_pid": True,
+                        "_walkcode_hook_parent_pid": 61111,
+                        "_walkcode_hook_process_tree_entries": remnant_tree,
+                        "_walkcode_hook_captured_at": now,
+                    },
+                )
+            self.assertEqual(res_remnant.reason, "unobserved_tui_hook")
+            self.assertEqual(session.writer_owner.kind, "orchestrator")
+            self.assertEqual(len(fake_tui_ctrl.terminate_calls), 1)
+            self.assertIn("61111", json.dumps(fake_tui_ctrl.terminate_calls[0]))
+
+            # 2. In-TUI `/resume` in an OLDER unrelated `agy` window (pid 62222 != superseded 61111,
+            #    even though its lstart predates owner_acquired_at!) -> cleanly hands back to terminal!
+            older_other_lstart = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(now - 600.0))
+            resumed_tree = [
+                {
+                    "pid": 62222,
+                    "ppid": 1,
+                    "lstart": older_other_lstart,
+                    "command": "/Users/alpha/.local/bin/agy",
+                }
+            ]
+            with mock.patch(
+                "walkcode.channel_native.tui_hooks._probe_process",
+                return_value=mock.Mock(
+                    status="ok",
+                    lstart=older_other_lstart,
+                    command="/Users/alpha/.local/bin/agy",
+                ),
+            ):
+                res_resume = await runtime.process_tui_hook(
+                    hook_type="PreInvocation",
+                    agent="antigravity",
+                    payload={
+                        "conversationId": conv_id,
+                        "invocationNum": 0,
+                        "initialNumSteps": 12,
+                        "lastUserInput": "Continuing from older terminal window!",
+                        "cwd": tmp,
+                        "transcriptPath": str(tpath),
+                        "_walkcode_infer_tui_pid": True,
+                        "_walkcode_hook_parent_pid": 62222,
+                        "_walkcode_hook_process_tree_entries": resumed_tree,
+                        "_walkcode_hook_captured_at": now,
+                    },
+                )
+            self.assertTrue(res_resume.accepted)
+            self.assertEqual(session.transport_kind, "external_tui")
+            self.assertEqual(session.writer_owner.kind, "external_tui")
+            self.assertEqual(len(fake_tui_ctrl.terminate_calls), 1)
+            self.assertIn("Continuing from older terminal window!", fake_channel.rendered_text())
+
+            # 3. Feishu-originated session (no prior takeover) resumed in any live `agy` window -> hands back!
+            conv_lark = "11111111-2222-3333-4444-555555555555"
+            binding2 = ChannelBinding(
+                channel_kind="lark",
+                account_id="bot",
+                chat_id="oc_chat_1",
+                thread_id="om_root_2",
+                root_message_id="om_root_2",
+            )
+            sess2 = runtime.state.sessions.create_structured_session(
+                transport_kind="antigravity_acp",
+                transport_ref={"conversation_id": conv_lark, "session_id": conv_lark, "cwd": tmp},
+                cwd=tmp,
+                binding=binding2,
+                owner=ActorRef(channel_kind="lark", actor_id="ou_owner", display_name="Owner"),
+            )
+            sess2.writer_owner.acquired_at = now - 30.0
+            with mock.patch(
+                "walkcode.channel_native.tui_hooks._probe_process",
+                return_value=mock.Mock(
+                    status="ok",
+                    lstart=older_other_lstart,
+                    command=f"/Users/alpha/.local/bin/agy --conversation={conv_lark}",
+                ),
+            ):
+                res_lark_hb = await runtime.process_tui_hook(
+                    hook_type="PreInvocation",
+                    agent="antigravity",
+                    payload={
+                        "conversationId": conv_lark,
+                        "invocationNum": 0,
+                        "initialNumSteps": 4,
+                        "lastUserInput": "Taking Feishu session to terminal",
+                        "cwd": tmp,
+                        "transcriptPath": str(tpath),
+                        "_walkcode_infer_tui_pid": True,
+                        "_walkcode_hook_parent_pid": 63333,
+                        "_walkcode_hook_process_tree_entries": [
+                            {
+                                "pid": 63333,
+                                "ppid": 1,
+                                "lstart": older_other_lstart,
+                                "command": f"/Users/alpha/.local/bin/agy --conversation={conv_lark}",
+                            }
+                        ],
+                        "_walkcode_hook_captured_at": now,
+                    },
+                )
+            self.assertTrue(res_lark_hb.accepted)
+            self.assertEqual(sess2.writer_owner.kind, "external_tui")
+            self.assertEqual(len(fake_tui_ctrl.terminate_calls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

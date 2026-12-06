@@ -60,7 +60,8 @@ Code map: `walkcode.channel_native` is a package whose `__init__.py` only
 re-exports. `models` (contracts), `config`, `stores` (everything
 `JsonFileStateStore` persists), `views`, `process_control`, `lark_adapter`,
 `claude_headless`, `codex_transport`, `codex_app_server` (codex JSON-RPC
-clients), `orchestrator` and `fakes` hold the code; imports only point to
+clients), `antigravity_transport` (Antigravity CLI `agy acp --stdio` client
+and transport), `orchestrator` and `fakes` hold the code; imports only point to
 modules earlier in that list. The Claude gate (`claude_gate`,
 `claude_gate_transport`) and Lark live/card modules (`lark_live`,
 `lark_cards`) sit beside them.
@@ -205,6 +206,11 @@ channel_kind + account_id + chat_id + thread_id + root_message_id
   prefers the managed Codex daemon control socket when the standalone daemon
   install exists, and falls back to `codex app-server --stdio` only when the
   shared daemon path is unavailable.
+- `antigravity` (alias `agy`) maps internally to the Antigravity ACP transport
+  (`antigravity_acp`), which drives the official `agy acp --stdio` JSON-RPC
+  server with native session resume, live model/effort switching, tool progress,
+  system prompt append (`_meta.antigravity.systemPrompt.append`), and
+  interactive permission callbacks.
 
 Users do not configure low-level transport names. Removed V3 env keys are
 rejected:

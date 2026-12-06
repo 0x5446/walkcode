@@ -29,11 +29,15 @@ from .orchestrator import Orchestrator
 from .process_control import (
     SHARED_APP_SERVER_CONTROLLER,
     _c_locale_env,
+    _command_is_antigravity_acp_process,
+    _command_is_antigravity_print_process,
+    _command_is_antigravity_tui_process,
     _command_is_claude_headless_sdk_process,
     _command_is_claude_tui_process,
     _command_is_codex_app_server_process,
     _command_is_codex_tui_process,
     _command_is_external_tui_process,
+    _local_lstart_epochs,
     _probe_process,
     _proc_identity_matches,
     _ProcProbe,
@@ -53,6 +57,8 @@ def _normalize_tui_agent(value: str) -> str:
         return "claude"
     if text in {"codex", "codex-cli", "codex-app-server"}:
         return "codex"
+    if text in {"antigravity", "agy", "antigravity-acp", "antigravity-cli"}:
+        return "antigravity"
     return text
 
 
@@ -66,6 +72,71 @@ def _payload_hook_event_name(payload: dict[str, Any]) -> str:
     )
 
 
+def _payload_transcript_path(payload: dict[str, Any]) -> str:
+    raw = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
+    if not raw:
+        return ""
+    return str(Path(raw).expanduser())
+
+
+def _antigravity_planner_usage(record: dict[str, Any]) -> dict[str, Any]:
+    usage: dict[str, Any] = {}
+    for src, dst in (
+        ("input_tokens", "input_tokens"),
+        ("cache_read_tokens", "cache_read_input_tokens"),
+        ("cache_creation_tokens", "cache_creation_input_tokens"),
+        ("output_tokens", "output_tokens"),
+    ):
+        val = record.get(src)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) > 0:
+            usage[dst] = int(val)
+    if usage:
+        usage["model_context_window"] = 1_048_576
+    return usage
+
+
+def _antigravity_last_assistant_message(payload: dict[str, Any]) -> str:
+    """Read the last PLANNER_RESPONSE text from an Antigravity transcript.jsonl."""
+    path = _payload_transcript_path(payload)
+    if not path:
+        return ""
+    boundary = _payload_transcript_boundary(payload)
+    try:
+        transcript = Path(path)
+        info = transcript.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return ""
+        limit = int(info.st_size)
+        if boundary is not None:
+            b_size, b_key = boundary
+            if b_key is None or b_key == (info.st_dev, info.st_ino):
+                limit = max(0, min(b_size, limit))
+        start = max(0, limit - 262144)
+        with transcript.open("rb") as fh:
+            fh.seek(start)
+            tail = fh.read(limit - start).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    for line in reversed(tail.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        rec_type = str(record.get("type", "") or "")
+        if rec_type == "USER_INPUT":
+            break
+        if rec_type == "PLANNER_RESPONSE":
+            content = record.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+    return ""
+
+
 def _transcript_meta_from_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Read model slug + last-turn usage from the transcript a hook points at.
 
@@ -75,12 +146,14 @@ def _transcript_meta_from_payload(payload: dict[str, Any]) -> tuple[str, dict[st
     Claude transcripts carry both on assistant records (message.model /
     message.usage); codex rollouts carry the model on turn_context records
     (payload.model) and usage on token_count event_msg records
-    (last_token_usage + model_context_window). Tail-read keeps it cheap on
-    long sessions.
+    (last_token_usage + model_context_window); Antigravity transcripts carry
+    both on PLANNER_RESPONSE records (and modelName on the hook payload).
+    Tail-read keeps it cheap on long sessions.
     """
-    path = str(payload.get("transcript_path", "") or "")
+    payload_model = str(payload.get("modelName", "") or "").strip()
+    path = _payload_transcript_path(payload)
     if not path:
-        return "", {}
+        return payload_model, {}
     try:
         transcript = Path(path).expanduser()
         # The path comes from an (unauthenticated) hook payload: refuse
@@ -88,13 +161,13 @@ def _transcript_meta_from_payload(payload: dict[str, Any]) -> tuple[str, dict[st
         # path can't block the event loop or read unboundedly.
         info = transcript.stat()
         if not stat.S_ISREG(info.st_mode):
-            return "", {}
+            return payload_model, {}
         with transcript.open("rb") as fh:
             if info.st_size > 65536:
                 fh.seek(-65536, os.SEEK_END)
             tail = fh.read(65536).decode("utf-8", "replace")
     except OSError:
-        return "", {}
+        return payload_model, {}
     model = ""
     usage: dict[str, Any] = {}
     for line in reversed(tail.splitlines()):
@@ -118,6 +191,15 @@ def _transcript_meta_from_payload(payload: dict[str, Any]) -> tuple[str, dict[st
                 if isinstance(record_usage, dict) and record_usage:
                     usage = dict(record_usage)
         record_type = str(record.get("type", "") or "")
+        if record_type == "PLANNER_RESPONSE":
+            if not model:
+                record_model = str(record.get("model", "") or "").strip()
+                if record_model:
+                    model = record_model
+            if not usage:
+                agy_usage = _antigravity_planner_usage(record)
+                if agy_usage:
+                    usage = agy_usage
         record_payload = record.get("payload")
         if isinstance(record_payload, dict):
             if not model and record_type == "turn_context":
@@ -130,7 +212,7 @@ def _transcript_meta_from_payload(payload: dict[str, Any]) -> tuple[str, dict[st
                 usage = _codex_token_count_usage(record_payload.get("info"))
         if model and usage:
             break
-    return model, usage
+    return model or payload_model, usage
 
 
 def _codex_token_count_usage(info: Any) -> dict[str, Any]:
@@ -173,6 +255,8 @@ def _normalize_tui_hook_type(value: str) -> str:
         "instructionsloaded": "instructions-loaded",
         "userpromptsubmit": "user-prompt-submit",
         "userpromptexpansion": "user-prompt-expansion",
+        "preinvocation": "pre-invocation",
+        "postinvocation": "post-invocation",
         "messagedisplay": "message-display",
         "pretooluse": "pre-tool",
         "permissionrequest": "permission-request",
@@ -224,8 +308,61 @@ def _tui_hook_observes_session(hook_type: str) -> bool:
     }
 
 
-def _tui_hook_can_claim_existing_session(hook_type: str) -> bool:
-    return hook_type in {"sync", "session-start"}
+def _tui_hook_can_claim_existing_session(
+    hook_type: str,
+    *,
+    transport_kind: str = "",
+    payload: dict[str, Any] | None = None,
+    owner_acquired_at: float = 0.0,
+    superseded_tui: dict[str, Any] | None = None,
+    has_prior_takeover: bool = False,
+) -> bool:
+    if hook_type in {"sync", "session-start"}:
+        return True
+    if (
+        transport_kind == "antigravity_acp"
+        and hook_type == "user-prompt-submit"
+        and isinstance(payload, dict)
+    ):
+        # Antigravity's `SessionStart` only fires once on a brand-new
+        # conversation, never on `agy --conversation=<id>` / `--resume` / `-c`
+        # or in-TUI `/resume`.  The first hook on terminal resume is
+        # `PreInvocation` (invocationNum == 0 -> user-prompt-submit).
+        tui_entries = [
+            entry
+            for entry in _tui_hook_process_tree_entries(payload)
+            if _command_is_antigravity_tui_process(str(entry.get("command", "") or ""))
+        ]
+        if not tui_entries:
+            return False
+        if isinstance(superseded_tui, dict) and superseded_tui.get("pid"):
+            try:
+                sup_pid = int(superseded_tui["pid"])
+            except (TypeError, ValueError):
+                sup_pid = 0
+            sup_lstart = " ".join(str(superseded_tui.get("lstart", "") or "").split())
+            if sup_pid > 1:
+                for entry in tui_entries:
+                    try:
+                        pid = int(entry.get("pid") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    lstart = " ".join(str(entry.get("lstart", "") or "").split())
+                    if pid == sup_pid and (not sup_lstart or not lstart or lstart == sup_lstart):
+                        # Exact pre-takeover TUI process survived -> let ADR 0053 sentinel kill it.
+                        return False
+                return True
+        if not has_prior_takeover:
+            # Session was never taken over from a TUI (e.g. Feishu-originated):
+            # no pre-takeover remnant can exist, so any live `agy` TUI resume hands back cleanly.
+            return True
+        # Legacy takeover without recorded superseded_tui: fall back to causal start time.
+        if owner_acquired_at > 0:
+            for entry in tui_entries:
+                epochs = _local_lstart_epochs(str(entry.get("lstart", "") or ""))
+                if epochs and max(epochs) >= owner_acquired_at - 1.0:
+                    return True
+    return False
 
 
 def _tui_hook_can_create_session(hook_type: str) -> bool:
@@ -264,6 +401,8 @@ def _tui_resume_ref(transport_kind: str, payload: dict[str, Any]) -> dict[str, A
         return {"agent_session_id": value}
     if transport_kind == "codex_app_server":
         return {"thread_id": value}
+    if transport_kind == "antigravity_acp":
+        return {"conversation_id": value}
     return {"session_id": value}
 
 
@@ -367,6 +506,12 @@ def _tui_hook_is_walkcode_headless_transport(transport_kind: str, payload: dict[
         return False
     if transport_kind == "claude_headless":
         return any(_command_is_claude_headless_sdk_process(command) for command in commands)
+    if transport_kind == "antigravity_acp":
+        return any(
+            _command_is_antigravity_acp_process(command)
+            or _command_is_antigravity_print_process(command)
+            for command in commands
+        )
     # Codex is deliberately absent: since codex 0.157 the TUI and WalkCode
     # share one managed app-server daemon, which runs every thread's hooks, so
     # an app-server in the process tree no longer means "ours". Codex hooks
@@ -417,6 +562,8 @@ def _tui_hook_has_external_tui_process_identity(transport_kind: str, payload: di
         return any(_command_is_claude_tui_process(command) for command in commands)
     if transport_kind == "codex_app_server":
         return any(_command_is_codex_tui_process(command) for command in commands)
+    if transport_kind == "antigravity_acp":
+        return any(_command_is_antigravity_tui_process(command) for command in commands)
     return True
 
 
@@ -445,6 +592,8 @@ def _tui_hook_has_live_tui_process(transport_kind: str, payload: dict[str, Any])
             continue
         if transport_kind == "codex_app_server" and not _command_is_codex_tui_process(captured_command):
             continue
+        if transport_kind == "antigravity_acp" and not _command_is_antigravity_tui_process(captured_command):
+            continue
         probe = _probe_process(pid)
         if probe.status != "ok":
             continue
@@ -453,6 +602,8 @@ def _tui_hook_has_live_tui_process(transport_kind: str, payload: dict[str, Any])
         if transport_kind == "claude_headless" and not _command_is_claude_tui_process(probe.command):
             continue
         if transport_kind == "codex_app_server" and not _command_is_codex_tui_process(probe.command):
+            continue
+        if transport_kind == "antigravity_acp" and not _command_is_antigravity_tui_process(probe.command):
             continue
         # ...and match the captured identity. Empty captured lstart degrades to
         # a command-only comparison (still far better than pid-only).
@@ -739,15 +890,26 @@ def _tui_event_id(
     # 2nd+ tool event of a long task look like a duplicate of the first and
     # got silently dropped (TUI codex output stopped syncing to Feishu).
     if _tui_hook_is_tool_lifecycle(hook_type):
-        tool_id = str(
-            _tui_payload_first(
-                payload,
-                ("tool_use_id", "tool_id", "toolCallId", "tool_call_id", "request_id", "id"),
-            )
-            or ""
-        )
+        tool_id = _tui_tool_id(payload)
         if tool_id:
             return f"external_tui:{hook_type}:{transport_kind}:{identity}:{tool_id}"
+    if transport_kind == "antigravity_acp":
+        # Antigravity fires global/workspace flat hooks twice in some setups with
+        # identical payload fields (verified live on agy 1.5.25). Anchor event
+        # ids to deterministic turn/step markers instead of _walkcode_deferred_id
+        # so the duplicate fire is cleanly absorbed by InboundLedger.
+        if hook_type == "user-prompt-submit" and "initialNumSteps" in payload:
+            prompt_hash = hashlib.sha1(
+                _tui_hook_text(hook_type, payload).encode("utf-8")
+            ).hexdigest()[:12]
+            return f"external_tui:{hook_type}:{transport_kind}:{identity}:step{payload.get('initialNumSteps')}:{prompt_hash}"
+        if hook_type == "stop" and "executionNum" in payload:
+            boundary = payload.get("_walkcode_transcript_size", "")
+            reason = str(payload.get("terminationReason", "") or "")
+            return f"external_tui:{hook_type}:{transport_kind}:{identity}:exec{payload.get('executionNum')}:{reason}:{boundary}"
+        if hook_type == "session-start":
+            parent_pid = payload.get("_walkcode_hook_parent_pid", "")
+            return f"external_tui:{hook_type}:{transport_kind}:{identity}:pid{parent_pid}"
     explicit = (
         payload.get("event_id")
         or payload.get("hook_event_id")
@@ -834,7 +996,7 @@ def _stamp_transcript_size(payload: dict[str, Any]) -> None:
     """
     if "_walkcode_transcript_size" in payload:
         return
-    path = str(payload.get("transcript_path", "") or "")
+    path = _payload_transcript_path(payload)
     if not path:
         return
     try:
@@ -976,6 +1138,13 @@ def _read_transcript_narration(
                 if codex_text:
                     texts.append(codex_text)
             continue
+        if entry_type == "PLANNER_RESPONSE":
+            # Antigravity transcript.jsonl line: assistant response (and any
+            # mid-turn narration accompanying tool_calls) lives in `content`.
+            agy_text = entry.get("content")
+            if isinstance(agy_text, str) and agy_text.strip():
+                texts.append(agy_text.strip())
+            continue
         if entry_type != "assistant":
             continue
         message = entry.get("message")
@@ -1017,7 +1186,11 @@ def _tui_hook_text(hook_type: str, payload: dict[str, Any]) -> str:
 
 
 def _tui_visible_text_from_payload(payload: dict[str, Any], *, include_prompt: bool = False) -> str:
-    keys = ("prompt", "message", "text", "last_assistant_message") if include_prompt else ("message", "text", "last_assistant_message")
+    keys = (
+        ("prompt", "lastUserInput", "message", "text", "last_assistant_message")
+        if include_prompt
+        else ("message", "text", "last_assistant_message")
+    )
     for key in keys:
         text = _tui_visible_text_from_value(payload.get(key))
         if text:
@@ -1087,17 +1260,41 @@ def _tui_hook_is_tool_lifecycle(hook_type: str) -> bool:
     }
 
 
+def _tui_tool_id(payload: dict[str, Any]) -> str:
+    direct = _tui_payload_first(
+        payload,
+        ("tool_use_id", "tool_id", "toolCallId", "tool_call_id", "request_id", "id"),
+    )
+    if direct:
+        return str(direct)
+    tool_call = payload.get("toolCall")
+    if isinstance(tool_call, dict):
+        nested = _tui_payload_first(tool_call, ("id", "toolCallId", "tool_use_id", "tool_id"))
+        if nested:
+            return str(nested)
+    return ""
+
+
+def _tui_tool_input(payload: dict[str, Any]) -> Any:
+    direct = _tui_payload_first(
+        payload,
+        ("summary", "message", "tool_input", "input", "arguments", "args"),
+    )
+    if direct:
+        return direct
+    tool_call = payload.get("toolCall")
+    if isinstance(tool_call, dict):
+        nested = _tui_payload_first(tool_call, ("args", "rawInput", "input", "arguments"))
+        if nested:
+            return nested
+    return ""
+
+
 def _tui_hook_tool_event(hook_type: str, payload: dict[str, Any]) -> AgentEvent | None:
     if not _tui_hook_is_tool_lifecycle(hook_type):
         return None
     tool_name = _tui_tool_name(payload) or "tool"
-    tool_id = str(
-        _tui_payload_first(
-            payload,
-            ("tool_use_id", "tool_id", "toolCallId", "tool_call_id", "request_id", "id"),
-        )
-        or ""
-    )
+    tool_id = _tui_tool_id(payload)
     if hook_type in {"post-tool-failure", "permission-denied"}:
         event_type = AgentEventType.TOOL_FAILED
         default_summary = "Tool failed" if hook_type == "post-tool-failure" else "Permission denied"
@@ -1105,14 +1302,11 @@ def _tui_hook_tool_event(hook_type: str, payload: dict[str, Any]) -> AgentEvent 
     elif hook_type == "post-tool":
         event_type = AgentEventType.TOOL_COMPLETED
         default_summary = "Tool completed"
-        summary_value = _tui_payload_first(payload, ("summary", "message"))
+        summary_value = _tui_payload_first(payload, ("summary", "message")) or _tui_tool_input(payload)
     else:
         event_type = AgentEventType.TOOL_STARTED
         default_summary = "Permission requested" if hook_type == "permission-request" else "Tool started"
-        summary_value = _tui_payload_first(
-            payload,
-            ("summary", "message", "tool_input", "input", "arguments", "args"),
-        )
+        summary_value = _tui_tool_input(payload)
     return AgentEvent(
         event_type,
         {
@@ -1127,11 +1321,12 @@ def _tui_tool_name(payload: dict[str, Any]) -> str:
     direct = _tui_payload_first(payload, ("tool_name", "toolName", "name", "command"))
     if direct:
         return str(direct)
-    tool = payload.get("tool")
-    if isinstance(tool, dict):
-        nested = _tui_payload_first(tool, ("name", "tool_name", "toolName", "command"))
-        if nested:
-            return str(nested)
+    for key in ("tool", "toolCall"):
+        tool = payload.get(key)
+        if isinstance(tool, dict):
+            nested = _tui_payload_first(tool, ("name", "tool_name", "toolName", "command"))
+            if nested:
+                return str(nested)
     return ""
 
 

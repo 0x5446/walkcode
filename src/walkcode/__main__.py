@@ -132,7 +132,7 @@ def main() -> None:
         "hook_type",
         help="Native TUI hook event type, e.g. Stop, UserPromptSubmit, stop, or user-prompt-submit",
     )
-    nh.add_argument("--agent", choices=["claude", "codex"], default="", help="Agent type for the TUI session")
+    nh.add_argument("--agent", choices=["claude", "codex", "antigravity"], default="", help="Agent type for the TUI session")
     nh.add_argument(
         "--defer",
         action="store_true",

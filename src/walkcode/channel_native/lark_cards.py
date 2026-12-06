@@ -33,8 +33,9 @@ _BUTTON_PRIMARY_ACTIONS = {
     "always_allow",
     "confirm_takeover",
     "takeover_and_send",
+    "takeover_approve",
 }
-_BUTTON_DANGER_ACTIONS = {"deny", "decline", "cancel"}
+_BUTTON_DANGER_ACTIONS = {"deny", "decline", "cancel", "takeover_deny"}
 
 _HEALTH_TEMPLATE = {
     "running": "blue",
@@ -454,6 +455,9 @@ _DECISION_LABELS = {
     "deny": ("🚫 已拒绝", "grey"),
     "decline": ("🚫 已拒绝", "grey"),
     "cancel": ("🚫 已取消", "grey"),
+    "takeover_approve": ("✅ 已接管并允许", "green"),
+    "takeover_deny": ("🚫 已接管并拒绝", "grey"),
+    "takeover_only": ("🔁 已接管会话", "green"),
 }
 
 
@@ -490,6 +494,63 @@ def _tui_conflict_notice_card(view: dict[str, Any]) -> dict[str, Any]:
             *extra,
         ],
     )
+
+
+def _tui_waiting_takeover_card(view: dict[str, Any]) -> dict[str, Any]:
+    prompt_kind = str(view.get("prompt_kind", "") or "permission")
+    if prompt_kind == "ask_user_question":
+        questions = view.get("questions")
+        submit = view.get("submit")
+        takeover_only = view.get("takeover_only")
+        if not isinstance(questions, list) or not questions:
+            elements: list[dict[str, Any]] = [_md_div("终端 TUI 正在等待你的回答。")]
+            if isinstance(takeover_only, dict) and takeover_only.get("token"):
+                elements.append(_action_row([_button(takeover_only)]))
+            return _card_message("⏳ 终端等待你的选择", "blue", elements)
+        if isinstance(submit, dict) and submit.get("token"):
+            form_card = _ask_user_form_card(questions, submit)
+            form_elements = list(form_card["content"]["elements"])
+            # Update form submit label to make takeover explicit
+            for el in form_elements:
+                if isinstance(el, dict) and el.get("tag") == "form":
+                    for child in el.get("elements", []):
+                        if isinstance(child, dict) and child.get("action_type") == "form_submit":
+                            child["text"] = {"tag": "plain_text", "content": "✅ 接管并提交回答"}
+            # Replace footer note and add standalone Takeover-only button
+            form_elements = [el for el in form_elements if not (isinstance(el, dict) and el.get("tag") == "note")]
+            if isinstance(takeover_only, dict) and takeover_only.get("token"):
+                form_elements.append(_action_row([_button(takeover_only)]))
+            form_elements.append(
+                _note("终端已原生弹出问题；如不在电脑前，提交后将自动接管会话并继续执行。")
+            )
+            return _card_message("⏳ 终端等待你的选择", "blue", form_elements)
+        btn_card = _ask_user_button_card(questions)
+        elements = list(btn_card["content"]["elements"])
+        if isinstance(takeover_only, dict) and takeover_only.get("token"):
+            elements.append(_action_row([_button(takeover_only)]))
+        elements.append(_note("终端已原生弹出问题；点选任意选项将自动接管会话并继续执行。"))
+        return _card_message("⏳ 终端等待你的选择", "blue", elements)
+
+    tool_name = str(view.get("tool_name", "") or "工具")
+    tool_input = view.get("tool_input", {})
+    if not isinstance(tool_input, dict):
+        tool_input = {"value": tool_input}
+    plan = str(tool_input.get("plan", "") or "")
+    if plan and tool_name in {"ExitPlanMode", "exit_plan_mode"}:
+        content = escape_lark_md(_clip(plan, PLAN_BODY_LIMIT))
+        title = "⏳ 终端等待计划确认"
+        template = "blue"
+    else:
+        input_str = _clip(json.dumps(tool_input, indent=2, ensure_ascii=False), TOOL_INPUT_LIMIT)
+        content = f"**Tool:** `{escape_lark_md(tool_name)}`\n**Input:**\n```json\n{input_str}\n```"
+        title = "⏳ 终端等待高风险确认" if view.get("high_risk") else "⏳ 终端等待权限确认"
+        template = "red" if view.get("high_risk") else "orange"
+    buttons = [_button(action) for action in view.get("actions", []) if isinstance(action, dict)]
+    elements = [_md_div(content)]
+    if buttons:
+        elements.append(_action_row(buttons))
+    elements.append(_note("终端已原生弹出确认；如不在电脑前，点下方按钮直接接管到飞书并继续。"))
+    return _card_message(title, template, elements)
 
 
 def _tui_permission_notice_card(view: dict[str, Any]) -> dict[str, Any]:
@@ -586,6 +647,7 @@ _CARD_RENDERERS = {
     "decision_result": _decision_result_card,
     "tui_conflict_notice": _tui_conflict_notice_card,
     "tui_permission_notice": _tui_permission_notice_card,
+    "tui_waiting_takeover": _tui_waiting_takeover_card,
 }
 
 

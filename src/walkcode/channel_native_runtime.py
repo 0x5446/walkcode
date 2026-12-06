@@ -27,6 +27,7 @@ from .channel_native import (
     ActorRef,
     AgentEventType,
     AgentTransport,
+    AntigravityAcpTransport,
     AuthorizationStore,
     BlockedReason,
     CapabilityUnsupported,
@@ -79,6 +80,12 @@ from .channel_native import (
     compact_sessions,
 )
 from .channel_native import claude_gate
+from .channel_native.antigravity_transport import (
+    _antigravity_tool_is_high_risk,
+    resolve_antigravity_cli_path,
+    UNSAFE_ANTIGRAVITY_PERMISSIONS_MESSAGE,
+)
+from .channel_native.claude_headless import _claude_tool_is_high_risk
 from .channel_native.claude_gate_transport import CLAUDE_GATE_TRANSPORT_KEY, ClaudeGateTransport
 from .channel_native.lark_live import AckRegistry, LarkIngressBridge, build_lark_live_api
 from .channel_native.codex_app_server import (
@@ -88,6 +95,7 @@ from .channel_native.codex_app_server import (
     _is_codex_hitl_server_request_message,
 )
 from .channel_native.tui_hooks import (
+    _antigravity_last_assistant_message,
     _codex_transcript_is_exec,
     _defer_tui_hook,
     _deferred_tui_hook_created_at,
@@ -99,6 +107,7 @@ from .channel_native.tui_hooks import (
     _payload_captured_at,
     _payload_hook_event_name,
     _payload_transcript_boundary,
+    _payload_transcript_path,
     _process_ref_identity,
     _process_ref_pid,
     _process_ref_state,
@@ -121,6 +130,9 @@ from .channel_native.tui_hooks import (
     _tui_hook_queue_dir,
     _tui_hook_text,
     _tui_hook_tool_event,
+    _tui_tool_id,
+    _tui_tool_input,
+    _tui_tool_name,
     _tui_chat_id,
     _tui_resume_ref,
     _tui_terminate_ref,
@@ -630,6 +642,10 @@ class ChannelNativeRuntime:
         # every 5 s pass forever, spawning a codex process and a log line each time.
         self._codex_mirror_backoff: dict[str, tuple[float, float, str]] = {}
         self._gate_always_allow: set[tuple[str, str]] = set()
+        # `tui_first` mode: debounced Feishu waiting+takeover notification
+        # timers keyed by (session_id, tool_id). Cancelled immediately if the
+        # user approves/answers in the terminal before the delay elapses.
+        self._tui_waiting_timers: dict[tuple[str, str], asyncio.Task[None]] = {}
         gate_transport = self._claude_gate_transport()
         if gate_transport is not None:
             gate_transport.on_gate_decision = self._record_gate_decision
@@ -1038,7 +1054,7 @@ class ChannelNativeRuntime:
         if zh:
             text = "🔄 后端已重启，会话和上下文都留着。下一条消息会带着当前配置（含新加的 MCP）恢复这个会话。"
             if shared:
-                text += "\n同一个 profile 的其他 codex 会话也断了一次，它们下条消息会自己恢复。"
+                text += f"\n同一个 profile 的其他 {self.config.agent} 会话也断了一次，它们下条消息会自己恢复。"
         else:
             text = (
                 "🔄 Backend restarted; the session and its context are intact. Your next "
@@ -1046,7 +1062,7 @@ class ChannelNativeRuntime:
             )
             if shared:
                 text += (
-                    "\nOther codex sessions on this profile were disconnected too; their "
+                    f"\nOther {self.config.agent} sessions on this profile were disconnected too; their "
                     "next message reconnects them."
                 )
         await _reply(text)
@@ -1140,9 +1156,12 @@ class ChannelNativeRuntime:
         ]
         if current and all(item["slug"] != current for item in models):
             models.insert(0, {"slug": current, "display_name": current, "marker": "current/custom"})
+        source_label = str(
+            getattr(transport, "model_list_source", "") or "codex app-server model/list"
+        )
         return {
             **inventory,
-            "source": "codex app-server model/list",
+            "source": source_label,
             "current": current,
             "reasoning": overrides.get("effort") or inventory.get("reasoning", ""),
             "models": models,
@@ -1613,6 +1632,7 @@ class ChannelNativeRuntime:
         finally:
             if hasattr(bridge, "stop"):
                 bridge.stop()
+            self._cancel_tui_waiting_timers()
             await self._stop_maintenance_tasks(maintenance_tasks)
             self.orchestrator.defer_event_drain = previous_defer_event_drain
 
@@ -1740,7 +1760,7 @@ class ChannelNativeRuntime:
             async with self._ingress_lock:
                 settled = 0
                 for session in self.state.sessions.iter_sessions():
-                    if session.transport_kind != "claude_headless":
+                    if session.transport_kind not in {"claude_headless", "antigravity_acp"}:
                         continue
                     if session.status == "stopped":
                         continue
@@ -2045,6 +2065,20 @@ class ChannelNativeRuntime:
         hook_type = _normalize_tui_hook_type(hook_type or _payload_hook_event_name(payload))
         if not hook_type:
             return SubmitResult(True, "missing_hook_type")
+        if hook_type == "pre-invocation":
+            # Antigravity fires PreInvocation before every model call in a turn:
+            # invocationNum == 0 marks the start of a user turn (with lastUserInput),
+            # while invocationNum > 0 is a mid-turn post-tool re-invocation.
+            inv_raw = payload.get("invocationNum")
+            try:
+                inv_num = int(inv_raw) if inv_raw is not None else 0
+            except (TypeError, ValueError):
+                inv_num = 0
+            if inv_num > 0:
+                return SubmitResult(True, "non_observation_hook")
+            hook_type = "user-prompt-submit"
+        elif hook_type == "post-tool" and str(payload.get("error", "") or "").strip():
+            hook_type = "post-tool-failure"
         if not _tui_hook_observes_session(hook_type):
             return SubmitResult(True, "non_observation_hook")
         agent_name = _normalize_tui_agent(agent or str(payload.get("agent", "") or ""))
@@ -2350,31 +2384,50 @@ class ChannelNativeRuntime:
         if normalized != "pre-tool":
             return None
         agent_name = _normalize_tui_agent(agent or str(payload.get("agent", "") or ""))
-        if (agent_name or self.config.agent) != "claude":
+        effective_agent = agent_name or self.config.agent
+        if effective_agent not in {"claude", "antigravity"}:
             return None
-        if _tui_hook_is_walkcode_headless_transport("claude_headless", payload):
-            # walkcode's own headless sessions gate in-process via can_use_tool;
-            # gating here would double-prompt every tool.
+        transport_kind = _agent_to_transport_kind(effective_agent)
+        if _tui_hook_is_walkcode_headless_transport(transport_kind, payload):
+            # walkcode's own headless sessions gate in-process (SDK can_use_tool
+            # or ACP session/request_permission); gating here would double-prompt.
             return None
-        rid = str(payload.get("tool_use_id", "") or "")
-        tool_name = str(payload.get("tool_name", "") or "")
-        tool_input = payload.get("tool_input")
-        if not isinstance(tool_input, dict):
-            tool_input = {}
+        rid = _tui_tool_id(payload)
+        tool_name = _tui_tool_name(payload)
+        raw_input = _tui_tool_input(payload)
+        tool_input = raw_input if isinstance(raw_input, dict) else {}
         if not rid or not tool_name:
             return None
-        options = self.config.agent_options.get("claude", {})
-        config_dir = str(options.get("config_dir", "") or os.environ.get("CLAUDE_CONFIG_DIR", ""))
-        permission_mode = str(payload.get("permission_mode", "") or "")
-        gate_tools = options.get("gate_tools")
-        kind = claude_gate.should_gate(
-            tool_name=tool_name,
-            tool_input=tool_input,
-            permission_mode=permission_mode,
-            allow_rules=claude_gate.profile_allow_rules(config_dir),
-            gate_mode=str(options.get("gate_mode", "") or "auto"),
-            gate_tools=gate_tools if isinstance(gate_tools, list) else None,
-        )
+        if effective_agent == "antigravity":
+            options = self.config.agent_options.get("antigravity", {})
+            permission_mode = str(payload.get("permission_mode", "") or options.get("mode", "") or "")
+            gate_tools = options.get("gate_tools")
+            default_tools = list(claude_gate.ANTIGRAVITY_DEFAULT_GATE_TOOLS)
+            kind = claude_gate.should_gate(
+                tool_name=tool_name,
+                tool_input=tool_input,
+                permission_mode=permission_mode,
+                allow_rules=[],
+                gate_mode=str(options.get("gate_mode", "") or "auto"),
+                gate_tools=gate_tools if isinstance(gate_tools, list) else default_tools,
+            )
+            session_native_id = str(
+                payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or ""
+            )
+        else:
+            options = self.config.agent_options.get("claude", {})
+            config_dir = str(options.get("config_dir", "") or os.environ.get("CLAUDE_CONFIG_DIR", ""))
+            permission_mode = str(payload.get("permission_mode", "") or "")
+            gate_tools = options.get("gate_tools")
+            kind = claude_gate.should_gate(
+                tool_name=tool_name,
+                tool_input=tool_input,
+                permission_mode=permission_mode,
+                allow_rules=claude_gate.profile_allow_rules(config_dir),
+                gate_mode=str(options.get("gate_mode", "") or "auto"),
+                gate_tools=gate_tools if isinstance(gate_tools, list) else None,
+            )
+            session_native_id = str(payload.get("session_id", "") or "")
         if not kind:
             return None
         state_path = self.state_store.path
@@ -2387,10 +2440,10 @@ class ChannelNativeRuntime:
         request = {
             "rid": rid,
             "kind": kind,
-            "agent": "claude",
-            "transport_kind": "claude_headless",
-            "session_id": str(payload.get("session_id", "") or ""),
-            "resume_ref": _tui_resume_ref("claude_headless", payload),
+            "agent": effective_agent,
+            "transport_kind": transport_kind,
+            "session_id": session_native_id,
+            "resume_ref": _tui_resume_ref(transport_kind, payload),
             "tool_name": tool_name,
             "tool_input": tool_input,
             "permission_mode": permission_mode,
@@ -2434,6 +2487,8 @@ class ChannelNativeRuntime:
                 reason=decision.get("reason", ""),
                 elapsed=int(time.monotonic() - started),
             )
+        if effective_agent == "antigravity":
+            return claude_gate.antigravity_pre_tool_use_output(kind, decision, tool_input)
         return claude_gate.pre_tool_use_output(kind, decision, tool_input)
 
     async def _drain_claude_gate_requests_forever(
@@ -2575,19 +2630,21 @@ class ChannelNativeRuntime:
                 return
 
     def _claude_gate_session_id(self, request: dict[str, Any]) -> str | None:
+        transport_kind = str(request.get("transport_kind", "") or "claude_headless")
         resume_ref = request.get("resume_ref")
         if isinstance(resume_ref, dict) and resume_ref:
             session_id = self.state.sessions.find_by_resume_ref(
-                transport_kind=str(request.get("transport_kind", "") or "claude_headless"),
+                transport_kind=transport_kind,
                 resume_ref=resume_ref,
             )
             if session_id:
                 return session_id
         sid = str(request.get("session_id", "") or "")
         if sid:
+            fallback_key = "conversation_id" if transport_kind == "antigravity_acp" else "agent_session_id"
             return self.state.sessions.find_by_resume_ref(
-                transport_kind="claude_headless",
-                resume_ref={"agent_session_id": sid},
+                transport_kind=transport_kind,
+                resume_ref={fallback_key: sid},
             )
         return None
 
@@ -2693,15 +2750,31 @@ class ChannelNativeRuntime:
                 await self.orchestrator.refresh_session_status_card(session)
                 return session
             if not session.writer_owner or session.writer_owner.kind != "external_tui":
+                owner_acquired_at = float(getattr(session.writer_owner, "acquired_at", 0.0) or 0.0)
+                owner_ext = getattr(session.writer_owner, "external_ref", None)
+                superseded_tui = owner_ext.get("superseded_tui") if isinstance(owner_ext, dict) else None
+                has_prior_takeover = bool(
+                    superseded_tui
+                    or session.last_progress_event == "takeover.completed"
+                    or self.state.sessions.has_completed_takeover(session.session_id)
+                )
+                can_claim = _tui_hook_can_claim_existing_session(
+                    hook_type,
+                    transport_kind=transport_kind,
+                    payload=payload,
+                    owner_acquired_at=owner_acquired_at,
+                    superseded_tui=superseded_tui,
+                    has_prior_takeover=has_prior_takeover,
+                )
                 if (
-                    not _tui_hook_can_claim_existing_session(hook_type)
+                    not can_claim
                     and (terminate_ref or {}).get("controller_kind") == SHARED_APP_SERVER_CONTROLLER
                 ):
                     # ADR 0065 §4: a TUI turn on a thread WalkCode drives through
                     # the shared daemon is mirrored from the event stream; there
                     # is no remnant process to hunt (the hook ran in the daemon).
                     return None
-                if not _tui_hook_can_claim_existing_session(hook_type):
+                if not can_claim:
                     # ADR 0053 sentinel: activity hooks (not session-start /
                     # sync) from an external TUI while the orchestrator owns
                     # the writer lease mean a TUI process survived a takeover
@@ -3343,7 +3416,7 @@ class ChannelNativeRuntime:
             )
 
     async def _drain_tui_narration(self, session, payload: dict[str, Any]) -> list[str]:
-        path = str(payload.get("transcript_path", "") or "")
+        path = _payload_transcript_path(payload)
         if not path:
             return []
         cursor = self._tui_transcript_cursors.get(session.session_id)
@@ -3355,7 +3428,7 @@ class ChannelNativeRuntime:
         return texts
 
     def _advance_tui_narration_cursor(self, session, payload: dict[str, Any]) -> None:
-        path = str(payload.get("transcript_path", "") or "")
+        path = _payload_transcript_path(payload)
         if not path:
             return
         try:
@@ -3405,10 +3478,144 @@ class ChannelNativeRuntime:
         while len(cursors) > 512:
             cursors.pop(next(iter(cursors)))
 
+    def _tui_gate_mode(self, agent: str) -> str:
+        effective = _normalize_tui_agent(agent) or self.config.agent
+        options = self.config.agent_options.get(effective, {})
+        return str(options.get("gate_mode", "") or "auto").strip().lower()
+
+    def _classify_tui_waiting_tool(
+        self,
+        agent: str,
+        payload: dict[str, Any],
+    ) -> tuple[str, str, dict[str, Any], bool]:
+        effective = _normalize_tui_agent(agent) or self.config.agent
+        if effective not in {"claude", "antigravity"}:
+            return "", "", {}, False
+        tool_name = _tui_tool_name(payload)
+        raw_input = _tui_tool_input(payload)
+        tool_input = raw_input if isinstance(raw_input, dict) else {}
+        if not tool_name:
+            return "", "", {}, False
+        options = self.config.agent_options.get(effective, {})
+        gate_mode = str(options.get("gate_mode", "") or "auto").strip().lower()
+        gate_tools = options.get("gate_tools")
+        if effective == "antigravity":
+            permission_mode = str(payload.get("permission_mode", "") or options.get("mode", "") or "")
+            allow_rules: list[str] = []
+            default_tools = list(claude_gate.ANTIGRAVITY_DEFAULT_GATE_TOOLS)
+            high_risk = _antigravity_tool_is_high_risk(tool_name)
+        else:
+            config_dir = str(options.get("config_dir", "") or os.environ.get("CLAUDE_CONFIG_DIR", ""))
+            permission_mode = str(payload.get("permission_mode", "") or "")
+            allow_rules = claude_gate.profile_allow_rules(config_dir)
+            default_tools = None
+            high_risk = _claude_tool_is_high_risk(tool_name)
+        kind = claude_gate.should_notify_tui_wait(
+            tool_name=tool_name,
+            tool_input=tool_input,
+            permission_mode=permission_mode,
+            allow_rules=allow_rules,
+            gate_mode=gate_mode,
+            gate_tools=gate_tools if isinstance(gate_tools, list) else default_tools,
+        )
+        return kind, tool_name, tool_input, high_risk
+
+    def _cancel_tui_waiting_timers(self, session_id: str = "", tool_id: str = "") -> None:
+        for key in list(self._tui_waiting_timers):
+            sid, tid = key
+            if session_id and sid != session_id:
+                continue
+            if tool_id and tid != tool_id:
+                continue
+            task = self._tui_waiting_timers.pop(key, None)
+            if task is not None and not task.done():
+                task.cancel()
+
+    async def _schedule_tui_waiting_notify(
+        self,
+        session,
+        *,
+        tool_id: str,
+        prompt_kind: str,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        high_risk: bool,
+        immediate: bool = False,
+    ) -> None:
+        key = (session.session_id, tool_id)
+        self._cancel_tui_waiting_timers(session.session_id, tool_id)
+        delay = 0.0 if immediate else max(0.0, float(self.config.tui_prompt_notify_delay))
+        if delay <= 0.0:
+            posted = await self.orchestrator.post_tui_waiting_takeover_prompt(
+                session.session_id,
+                tool_id=tool_id,
+                prompt_kind=prompt_kind,
+                tool_name=tool_name,
+                tool_input=tool_input,
+                high_risk=high_risk,
+            )
+            if posted:
+                self.save_state()
+            return
+        expected_generation = session.generation
+        session_id = session.session_id
+
+        async def _fire() -> None:
+            try:
+                await asyncio.sleep(delay)
+                async with self._ingress_lock:
+                    if self._tui_waiting_timers.get(key) is not asyncio.current_task():
+                        return
+                    self._tui_waiting_timers.pop(key, None)
+                    try:
+                        cur = self.state.sessions.get(session_id)
+                    except KeyError:
+                        return
+                    if (
+                        cur.status == "stopped"
+                        or cur.generation != expected_generation
+                        or not cur.writer_owner
+                        or cur.writer_owner.kind != "external_tui"
+                    ):
+                        return
+                    posted = await self.orchestrator.post_tui_waiting_takeover_prompt(
+                        session_id,
+                        tool_id=tool_id,
+                        prompt_kind=prompt_kind,
+                        tool_name=tool_name,
+                        tool_input=tool_input,
+                        high_risk=high_risk,
+                    )
+                    if posted:
+                        self.save_state()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                _log_degrade(
+                    "tui_wait_notify_failed",
+                    session_id=session_id,
+                    tool_id=tool_id,
+                    error=exc,
+                )
+
+        self._tui_waiting_timers[key] = asyncio.create_task(
+            _fire(), name=f"walkcode-tui-wait-{session_id}-{tool_id}"
+        )
+
     async def _send_tui_hook_output(
         self, session, *, hook_type: str, payload: dict[str, Any], agent: str = ""
     ) -> None:
-        if hook_type in {"user-prompt-submit", "stop"} and session.lifecycle_state == "WAITING_PERMISSION":
+        cancel_timers = getattr(self, "_cancel_tui_waiting_timers", None)
+        retire_wait = getattr(self.orchestrator, "retire_tui_waiting_cards", None)
+        if hook_type in {"user-prompt-submit", "stop"}:
+            if callable(cancel_timers):
+                cancel_timers(session.session_id)
+            if callable(retire_wait):
+                await retire_wait(session.session_id)
+        if hook_type in {"user-prompt-submit", "stop"} and session.lifecycle_state in {
+            "WAITING_PERMISSION",
+            "WAITING_USER",
+        }:
             # A new prompt or a finished turn means the approval prompt is
             # gone (answered or rejected) even when no tool event followed —
             # otherwise the card keeps showing "waiting for approval".
@@ -3416,6 +3623,12 @@ class ChannelNativeRuntime:
             await self.orchestrator.refresh_session_status_card(session)
         tool_event = _tui_hook_tool_event(hook_type, payload)
         if tool_event is not None:
+            tool_id = str(tool_event.payload.get("tool_id", "") or _tui_tool_id(payload) or "")
+            if hook_type in {"post-tool", "post-tool-failure", "permission-denied"}:
+                if callable(cancel_timers):
+                    cancel_timers(session.session_id, tool_id)
+                if callable(retire_wait):
+                    await retire_wait(session.session_id, tool_id=tool_id)
             session.last_event_seq += 1
             self.orchestrator._record_session_progress(session, tool_event)
             # A TUI approval prompt must be loud: flip the health card to
@@ -3424,7 +3637,7 @@ class ChannelNativeRuntime:
             # the terminal, so the reader needs to know to go there).
             if hook_type == "permission-request":
                 session.lifecycle_state = "WAITING_PERMISSION"
-            elif session.lifecycle_state == "WAITING_PERMISSION":
+            elif session.lifecycle_state in {"WAITING_PERMISSION", "WAITING_USER"}:
                 session.lifecycle_state = "EXTERNAL_OBSERVED_READONLY"
             await self.orchestrator.refresh_session_status_card(session)
             view = self.orchestrator._event_to_view(session, tool_event)
@@ -3445,24 +3658,66 @@ class ChannelNativeRuntime:
                         ),
                     )
                 await self.orchestrator._upsert_tool_progress_view(session, channel, view)
-            if hook_type == "permission-request":
-                await self.orchestrator._send_session_view(
-                    session,
-                    {
-                        "type": "tui_permission_notice",
-                        "tool_name": str(tool_event.payload.get("tool_name", "") or ""),
-                        "summary": str(tool_event.payload.get("summary", "") or ""),
-                    },
-                    idempotency_key=f"external_tui:permission:{session.last_event_seq}",
-                )
+            gate_mode_fn = getattr(self, "_tui_gate_mode", None)
+            tui_first = callable(gate_mode_fn) and gate_mode_fn(agent) == "tui_first"
+            if hook_type == "pre-tool" and tui_first and tool_id:
+                prompt_kind, t_name, t_input, high_risk = self._classify_tui_waiting_tool(agent, payload)
+                if prompt_kind:
+                    await self._schedule_tui_waiting_notify(
+                        session,
+                        tool_id=tool_id,
+                        prompt_kind=prompt_kind,
+                        tool_name=t_name,
+                        tool_input=t_input,
+                        high_risk=high_risk,
+                    )
+            elif hook_type == "permission-request":
+                if tui_first:
+                    t_name = str(tool_event.payload.get("tool_name", "") or _tui_tool_name(payload) or "")
+                    raw_in = _tui_tool_input(payload)
+                    t_input = raw_in if isinstance(raw_in, dict) else {}
+                    effective_agent = _normalize_tui_agent(agent) or self.config.agent
+                    high_risk = (
+                        _antigravity_tool_is_high_risk(t_name)
+                        if effective_agent == "antigravity"
+                        else _claude_tool_is_high_risk(t_name)
+                    )
+                    prompt_kind = (
+                        claude_gate.KIND_ASK_USER
+                        if t_name in claude_gate.ASK_USER_TOOL_NAMES
+                        else claude_gate.KIND_PERMISSION
+                    )
+                    await self._schedule_tui_waiting_notify(
+                        session,
+                        tool_id=tool_id or f"perm-{session.last_event_seq}",
+                        prompt_kind=prompt_kind,
+                        tool_name=t_name,
+                        tool_input=t_input,
+                        high_risk=high_risk,
+                        immediate=True,
+                    )
+                else:
+                    await self.orchestrator._send_session_view(
+                        session,
+                        {
+                            "type": "tui_permission_notice",
+                            "tool_name": str(tool_event.payload.get("tool_name", "") or ""),
+                            "summary": str(tool_event.payload.get("summary", "") or ""),
+                        },
+                        idempotency_key=f"external_tui:permission:{session.last_event_seq}",
+                    )
             return
         text = _tui_hook_text(hook_type, payload)
+        if hook_type == "stop" and agent == "antigravity" and not text:
+            # Antigravity Stop hook carries transcriptPath instead of inline
+            # last_assistant_message; extract the final PLANNER_RESPONSE text.
+            text = await asyncio.to_thread(_antigravity_last_assistant_message, payload)
         if hook_type == "user-prompt-submit" and not text:
             # 空文本不可能是回显；先盖水位再走后面的空文本早退。
             self.orchestrator._stamp_last_user_input(
                 session, _payload_captured_at(payload) or 0.0
             )
-        if hook_type == "stop" and agent == "codex":
+        if hook_type == "stop" and agent in {"codex", "antigravity"}:
             # Codex (verified against codex-cli 0.144.5) has no MessageDisplay
             # hook, so narration written after the turn's last tool call has
             # no hook carrier at all — only last_assistant_message rides the
@@ -3511,7 +3766,10 @@ class ChannelNativeRuntime:
         # The permission-request hook already sent the orange notice card;
         # Claude's follow-up Notification ("Claude needs your permission")
         # would just repeat it.
-        if hook_type == "notification" and session.lifecycle_state == "WAITING_PERMISSION":
+        if hook_type == "notification" and session.lifecycle_state in {
+            "WAITING_PERMISSION",
+            "WAITING_USER",
+        }:
             return
         # Idle noise ("Claude is waiting for your input") adds nothing on the
         # channel: the status card already shows the session is idle.
@@ -3598,10 +3856,32 @@ class ChannelNativeRuntime:
         }
 
 
+def _antigravity_hook_default_output(hook_type: str) -> dict[str, Any]:
+    """Default fail-open stdout JSON for Antigravity hook events.
+
+    Per https://antigravity.google/docs/hooks.md:
+    - ``PreToolUse`` requires ``decision``; ``"allow"`` delegates to the next
+      hook or default policy (missing ``decision`` / ``{}`` fails closed).
+    - ``Stop`` requires ``decision``; any value other than ``"continue"``
+      allows the agent to stop.
+    - ``SessionStart``, ``PreInvocation``, and ``PostToolUse`` accept ``{}``.
+    """
+    normalized = _normalize_tui_hook_type(hook_type)
+    if normalized == "pre-tool":
+        return {"decision": "allow"}
+    if normalized == "stop":
+        return {"decision": "allow"}
+    return {}
+
+
 def run_native_cli(args) -> None:
     deferred_hook = (
         args.native_command == "hook" and getattr(args, "defer", False)
         and not getattr(args, "gate", False)
+    )
+    is_antigravity_hook = (
+        args.native_command == "hook"
+        and _normalize_tui_agent(getattr(args, "agent", "") or "") == "antigravity"
     )
     try:
         if deferred_hook:
@@ -3610,6 +3890,11 @@ def run_native_cli(args) -> None:
             runtime = ChannelNativeRuntime.from_env()
     except ChannelConfigError as exc:
         print(f"channel-native config error: {exc}", file=sys.stderr)
+        if is_antigravity_hook and (getattr(args, "gate", False) or deferred_hook):
+            # Fail open on Antigravity hook misconfiguration so a broken or
+            # missing WalkCode env file never bricks every CLI tool call.
+            print(json.dumps(_antigravity_hook_default_output(args.hook_type), ensure_ascii=False))
+            raise SystemExit(0) from None
         raise SystemExit(1) from None
     if args.native_command == "doctor":
         status = runtime.describe()
@@ -3658,6 +3943,8 @@ def run_native_cli(args) -> None:
             )
             if output is not None:
                 print(json.dumps(output, ensure_ascii=False))
+            elif (getattr(args, "agent", "") or runtime.config.agent) == "antigravity":
+                print(json.dumps(_antigravity_hook_default_output(args.hook_type), ensure_ascii=False))
             raise SystemExit(0)
         if deferred_hook:
             queued = _defer_tui_hook(
@@ -3668,6 +3955,8 @@ def run_native_cli(args) -> None:
             )
             if getattr(args, "json", False):
                 print(json.dumps(queued, indent=2, sort_keys=True))
+            elif (getattr(args, "agent", "") or config.agent) == "antigravity":
+                print(json.dumps(_antigravity_hook_default_output(args.hook_type), ensure_ascii=False))
             raise SystemExit(0)
         result = asyncio.run(
             runtime.process_tui_hook(
@@ -3822,6 +4111,35 @@ def _build_transports(config: ChannelNativeConfig) -> dict[str, AgentTransport]:
             )
         else:
             transports[kind] = _UnavailableTransport(kind, "codex CLI is not installed")
+    elif kind == "antigravity_acp":
+        agy_options = config.agent_options.get("antigravity", {})
+        cli_path = resolve_antigravity_cli_path(agy_options.get("cli_path"))
+        allowlist_configured = _channel_allowlist_configured(config.channel)
+        skip_permissions = bool(agy_options.get("dangerously_skip_permissions", False))
+        unrestricted_ok = bool(agy_options.get("unrestricted_without_allowlist_ok", False))
+        if skip_permissions and not allowlist_configured and not unrestricted_ok:
+            raise ChannelConfigError(UNSAFE_ANTIGRAVITY_PERMISSIONS_MESSAGE)
+        if cli_path:
+            transports[kind] = AntigravityAcpTransport(
+                cli_path=cli_path,
+                mode=str(agy_options.get("mode", "") or ""),
+                default_model=str(agy_options.get("model", "") or ""),
+                sandbox=bool(agy_options.get("sandbox", False)),
+                dangerously_skip_permissions=skip_permissions,
+                app_data_dir=str(agy_options.get("app_data_dir", "") or ""),
+                gemini_dir=str(agy_options.get("gemini_dir", "") or ""),
+                agent=str(agy_options.get("agent", "") or ""),
+                environment_context=_channel_environment_context(config.channel.kind),
+            )
+        else:
+            transports[kind] = _UnavailableTransport(
+                kind, "Antigravity CLI (agy) is not installed"
+            )
+        # PreToolUse gate decisions for TUI-observed Antigravity sessions
+        # (same spool rendezvous as Claude TUI gate).
+        transports[CLAUDE_GATE_TRANSPORT_KEY] = ClaudeGateTransport(
+            gate_state_path=config.state_path,
+        )
     else:
         transports[kind] = _UnavailableTransport(kind, f"unknown transport: {kind}")
     return transports
@@ -3961,6 +4279,8 @@ def _agent_selector_command(inbound: Any) -> tuple[str, str] | None:
         "claude-code": "claude",
         "claudecode": "claude",
         "codex": "codex",
+        "antigravity": "antigravity",
+        "agy": "antigravity",
     }
     agent = aliases.get(name)
     if agent is None:
@@ -4001,6 +4321,11 @@ def _parse_bot_command(inbound: Any, agent: str = "") -> tuple[str, str] | None:
             return "new-thread", ""
         if name in _CODEX_CHAT_UNSUPPORTED:
             return "unsupported", name
+    elif agent == "antigravity":
+        if name == "effort":
+            return "effort", argument.strip()
+        if name in {"clear", "new"}:
+            return "new-thread", ""
     aliases = {
         "status": "status",
         "sessions": "sessions",
@@ -4066,8 +4391,28 @@ _CODEX_NATIVE_COMMANDS = [
 ]
 
 
+_ANTIGRAVITY_NATIVE_COMMANDS = [
+    {"command": "clear", "description": "Antigravity: start a new conversation in this topic"},
+    {"command": "new", "description": "Antigravity: start a new conversation in this topic"},
+    {"command": "compact", "description": "Antigravity: compact conversation context"},
+    {"command": "effort", "description": "Antigravity: show or set thinking level"},
+    {"command": "plan", "description": "Antigravity: plan carefully before executing"},
+    {"command": "goal", "description": "Antigravity: run until the specified goal is finished"},
+    {"command": "grill-me", "description": "Antigravity: interactive interview to align on a plan"},
+    {"command": "boost", "description": "Antigravity: deep thinking and rigorous verification"},
+]
+
+
 def _command_menu(agent: str) -> list[dict[str, str]]:
-    native = _CLAUDE_NATIVE_COMMANDS if agent == "claude" else _CODEX_NATIVE_COMMANDS if agent == "codex" else []
+    native = (
+        _CLAUDE_NATIVE_COMMANDS
+        if agent == "claude"
+        else _CODEX_NATIVE_COMMANDS
+        if agent == "codex"
+        else _ANTIGRAVITY_NATIVE_COMMANDS
+        if agent == "antigravity"
+        else []
+    )
     commands: list[dict[str, str]] = []
     seen: set[str] = set()
     for command in [*_WALKCODE_COMMANDS, *native]:
@@ -4126,7 +4471,12 @@ def _transport_thread_overrides(transport: Any, session: Any) -> dict[str, str]:
     getter = getattr(transport, "thread_overrides", None)
     if getter is None:
         return {}
-    return getter(str(session.transport_ref.get("thread_id", "") or ""))
+    identity = str(
+        session.transport_ref.get("thread_id", "")
+        or session.transport_ref.get("conversation_id", "")
+        or ""
+    )
+    return getter(identity)
 
 
 def _mcp_status_text(servers: list[dict[str, Any]]) -> str:
@@ -4266,7 +4616,40 @@ def _local_model_inventory(config: ChannelNativeConfig, transport_kind: str) -> 
         return _claude_local_model_inventory(config)
     if transport_kind == "codex_app_server":
         return _codex_local_model_inventory(config)
+    if transport_kind == "antigravity_acp":
+        return _antigravity_local_model_inventory(config)
     return {"source": "", "models": [], "notes": [f"No local model inventory for {transport_kind}."]}
+
+
+def _antigravity_local_model_inventory(config: ChannelNativeConfig) -> dict[str, Any]:
+    options = config.agent_options.get("antigravity", {})
+    configured = str(options.get("model", "") or "").strip()
+    gemini_dir = Path(str(options.get("gemini_dir", "") or "~/.gemini")).expanduser()
+    app_data_dir = str(options.get("app_data_dir", "") or "antigravity-cli").strip()
+    settings_path = (
+        Path(app_data_dir).expanduser() / "settings.json"
+        if "/" in app_data_dir or app_data_dir.startswith("~")
+        else gemini_dir / app_data_dir / "settings.json"
+    )
+    current = configured
+    models: list[dict[str, str]] = []
+    notes: list[str] = []
+    if not current and settings_path.is_file():
+        try:
+            data = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                current = str(data.get("model", "") or "").strip()
+        except Exception as exc:
+            notes.append(f"Could not read Antigravity settings: {exc}")
+    if current:
+        models.append({"slug": current, "display_name": current, "marker": "configured"})
+    notes.append("Live model list populates from Antigravity ACP once a session is opened.")
+    return {
+        "source": str(settings_path) if settings_path.is_file() else "antigravity config",
+        "current": current,
+        "models": models,
+        "notes": notes,
+    }
 
 
 def _claude_local_model_inventory(config: ChannelNativeConfig) -> dict[str, Any]:
@@ -4642,7 +5025,7 @@ def _format_status(status: dict[str, Any]) -> str:
 
 def _launchd_service_label(channel_kind: str, agent: str, profile: str = "") -> str:
     value = str(agent or "").strip().lower()
-    if value not in {"claude", "codex"}:
+    if value not in {"claude", "codex", "antigravity"}:
         return ""
     if profile:
         return f"com.walkcode.{profile}-{value}"

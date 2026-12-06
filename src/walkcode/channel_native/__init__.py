@@ -190,6 +190,9 @@ from .process_control import (
     _claude_process_moved_to_another_session,
     claude_tui_current_session,
     _command_executable_basename,
+    _command_is_antigravity_acp_process,
+    _command_is_antigravity_print_process,
+    _command_is_antigravity_tui_process,
     _command_is_claude_headless_sdk_process,
     _command_is_claude_tui_process,
     _command_is_codex_app_server_process,
@@ -250,6 +253,13 @@ from .codex_transport import (
     _CodexToolItemSpec,
     UNSAFE_SANDBOX_MESSAGE,
 )
+from .antigravity_transport import (
+    ANTIGRAVITY_ALLOWED_MODES,
+    AntigravityAcpClient,
+    AntigravityAcpTransport,
+    resolve_antigravity_cli_path,
+    UNSAFE_ANTIGRAVITY_PERMISSIONS_MESSAGE,
+)
 from .orchestrator import (
     AgentTransport,
     ChannelAdapter,
@@ -290,6 +300,8 @@ __all__ = [
     "AgentEvent",
     "AgentEventType",
     "AgentTransport",
+    "AntigravityAcpClient",
+    "AntigravityAcpTransport",
     "AttachmentRef",
     "AuthorizationResult",
     "AuthorizationStore",

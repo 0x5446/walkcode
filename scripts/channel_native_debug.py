@@ -112,7 +112,7 @@ def main() -> None:
 
     smoke = sub.add_parser("agent-smoke", help="Validate one agent adapter; live turn only with --live")
     smoke.add_argument("--json", action="store_true")
-    smoke.add_argument("--agent", choices=["claude", "codex"], default="")
+    smoke.add_argument("--agent", choices=["claude", "codex", "antigravity"], default="")
     smoke.add_argument("--live", action="store_true", help="Launch the configured agent and submit a minimal prompt")
     smoke.add_argument(
         "--prompt",
@@ -947,7 +947,7 @@ def _expected_channel_native_service_label() -> str:
     except Exception:
         return ""
     agent = str(config.agent or "").strip().lower()
-    if agent not in {"claude", "codex"}:
+    if agent not in {"claude", "codex", "antigravity"}:
         return ""
     return _launchd_service_label(config.channel.kind, agent, config.profile)
 
@@ -1167,7 +1167,7 @@ def _detect_process_env_remnants(*, root: Path, environ: dict[str, str]) -> list
                 {
                     "kind": "missing_agent_binding",
                     "path": _home_relative(root, env_path),
-                    "action": "set WALKCODE_AGENT=claude or WALKCODE_AGENT=codex so this bot has one agent identity",
+                    "action": "set WALKCODE_AGENT=claude, WALKCODE_AGENT=codex, or WALKCODE_AGENT=antigravity so this bot has one agent identity",
                 }
             )
     return remnants
@@ -1222,6 +1222,8 @@ def _transport_kind_for_agent(agent: str) -> str:
         return "claude_headless"
     if agent == "codex":
         return "codex_app_server"
+    if agent == "antigravity":
+        return "antigravity_acp"
     return ""
 
 
