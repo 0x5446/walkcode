@@ -55,14 +55,17 @@ from walkcode.channel_native.antigravity_transport import (
     _AcpStreamFailure,
     _antigravity_tool_is_high_risk,
     _build_acp_command,
+    _clean_antigravity_text,
     resolve_antigravity_cli_path,
 )
 from walkcode.channel_native.models import _durable_resume_ref
 from walkcode.channel_native_runtime import (
     ChannelNativeRuntime,
+    _agent_command_text,
     _agent_selector_command,
     _build_transports,
     _command_menu,
+    _is_agent_session_starter_command,
     _launchd_service_label,
     _parse_bot_command,
 )
@@ -301,7 +304,28 @@ class AntigravityConfigTests(unittest.TestCase):
         self.assertEqual(_parse_bot_command(_Inbound("/clear"), "antigravity"), ("new-thread", ""))
         self.assertEqual(_parse_bot_command(_Inbound("/new"), "antigravity"), ("new-thread", ""))
         menu_names = {item["command"] for item in _command_menu("antigravity")}
-        self.assertTrue({"status", "model", "effort", "clear", "new", "compact", "reload"} <= menu_names)
+        self.assertTrue({"status", "model", "effort", "clear", "new", "compact", "reload", "goal", "plan", "boost", "grill-me"} <= menu_names)
+        self.assertTrue(_is_agent_session_starter_command("/goal ship it", "antigravity"))
+        self.assertTrue(_is_agent_session_starter_command("/GOAL@bot\nmultiline", "antigravity"))
+        self.assertTrue(_is_agent_session_starter_command("/grill_me align design", "antigravity"))
+        self.assertFalse(_is_agent_session_starter_command("/compact", "antigravity"))
+        self.assertFalse(_is_agent_session_starter_command("/goal ship it", "claude"))
+        self.assertFalse(_is_agent_session_starter_command("/goal ship it", "codex"))
+        self.assertEqual(_agent_command_text("antigravity", "/GOAL@mybot fix tests"), "/goal fix tests")
+        self.assertEqual(_agent_command_text("antigravity", "  /GOAL@mybot fix tests"), "/goal fix tests")
+        self.assertEqual(_agent_command_text("antigravity", "/grill_me@mybot\nline 2"), "/grill-me\nline 2")
+        # Filesystem paths starting with `/` must never be lowercased or truncated at `@`.
+        self.assertEqual(
+            _agent_command_text("antigravity", "/Users/alpha/node_modules/@scope/pkg/index.ts explain"),
+            "/Users/alpha/node_modules/@scope/pkg/index.ts explain",
+        )
+        self.assertEqual(
+            _agent_command_text("antigravity", "/tmp/screenshot@2x.png check"),
+            "/tmp/screenshot@2x.png check",
+        )
+        self.assertEqual(_clean_antigravity_text("GOAL_OK\n<!-- GOAL_COMPLETE -->").strip(), "GOAL_OK")
+        self.assertEqual(_clean_antigravity_text("Need task.\n\n<!-- GOAL_CANCELLED -->").strip(), "Need task.")
+        self.assertEqual(_clean_antigravity_text("plain text"), "plain text")
 
     def test_tool_risk_classification(self) -> None:
         self.assertFalse(_antigravity_tool_is_high_risk("read_file"))
@@ -720,6 +744,285 @@ class AntigravityTransportTests(unittest.IsolatedAsyncioTestCase):
             await runtime._settle_orphan_headless_sessions_once()
             self.assertEqual(session.status, "stopped")
             self.assertEqual(session.stop_reason, "runtime_restart")
+
+    async def test_goal_multi_iteration_flushes_narration_and_strips_internal_markers(self) -> None:
+        client = _FakeAcpClient()
+        transport = AntigravityAcpTransport(client=client)
+        handle = await transport.launch(LaunchSpec(cwd="/tmp/repo", session_id="sess-goal"))
+
+        def _handle_prompt(req_id, params, fut, fake_client):
+            sid = params["sessionId"]
+            q = fake_client.queue_for(sid)
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "Step 1 done"},
+                        },
+                    },
+                }
+            )
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "usage_update", "used": 1000, "size": 1048576},
+                    },
+                }
+            )
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": "continuing goal"},
+                        },
+                    },
+                }
+            )
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "\n\nStep 2 done\n<!-- GOAL_COMPLETE -->"},
+                        },
+                    },
+                }
+            )
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "usage_update", "used": 2000, "size": 1048576},
+                    },
+                }
+            )
+            fut.set_result(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"stopReason": "end_turn", "usage": {"inputTokens": 2000, "outputTokens": 50}},
+                }
+            )
+
+        client.prompt_handler = _handle_prompt
+        await transport.submit_turn(handle, TurnInput(text="/goal finish two steps"), "idem-goal")
+        events = [ev async for ev in await transport.events(handle)]
+        self.assertEqual(
+            [e.type for e in events],
+            [AgentEventType.TURN_NARRATION, AgentEventType.TURN_DELTA, AgentEventType.TURN_COMPLETED],
+        )
+        self.assertEqual(events[0].payload["text"], "Step 1 done")
+        self.assertEqual(events[1].payload["text"], "Step 2 done")
+
+    async def test_goal_marker_only_final_iteration_preserves_full_narration_as_final_delta(self) -> None:
+        client = _FakeAcpClient()
+        transport = AntigravityAcpTransport(client=client)
+        handle = await transport.launch(LaunchSpec(cwd="/tmp/repo", session_id="sess-goal-marker"))
+        long_summary = "Full summary: " + ("x" * 700)
+
+        def _handle_prompt(req_id, params, fut, fake_client):
+            sid = params["sessionId"]
+            q = fake_client.queue_for(sid)
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": long_summary},
+                        },
+                    },
+                }
+            )
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "usage_update", "used": 1000, "size": 1048576},
+                    },
+                }
+            )
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": "verifying done"},
+                        },
+                    },
+                }
+            )
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "<!-- GOAL_COMPLETE -->"},
+                        },
+                    },
+                }
+            )
+            fut.set_result(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"stopReason": "end_turn"},
+                }
+            )
+
+        client.prompt_handler = _handle_prompt
+        await transport.submit_turn(handle, TurnInput(text="/goal finish cleanly"), "idem-goal-marker")
+        events = [ev async for ev in await transport.events(handle)]
+        self.assertEqual(
+            [e.type for e in events],
+            [AgentEventType.TURN_NARRATION, AgentEventType.TURN_DELTA, AgentEventType.TURN_COMPLETED],
+        )
+        self.assertEqual(events[1].payload["text"], long_summary)
+
+    async def test_runtime_allows_antigravity_goal_from_root_and_preserves_prefix_on_thread_seed(self) -> None:
+        from walkcode.channel_native.fakes import FakeAgentTransport
+        from walkcode.channel_native.lark_adapter import LarkBotApi
+        from walkcode.channel_native.models import TransportCapabilities
+
+        class _SeedableLarkApi(LarkBotApi):
+            def __init__(self):
+                self.calls: list[tuple[str, dict]] = []
+                self.root_items: dict[str, dict] = {}
+                self.thread_items: dict[str, list[dict]] = {}
+                super().__init__(caller=self._call)
+
+            async def _call(self, method, payload):
+                self.calls.append((method, dict(payload)))
+                if method == "getMessage":
+                    item = self.root_items.get(str(payload.get("message_id", "")))
+                    return {"ok": True, "data": {"items": [item] if item else []}}
+                if method == "listThreadMessages":
+                    items = self.thread_items.get(str(payload.get("container_id", "")), [])
+                    return {"ok": True, "data": {"items": list(items), "has_more": False}}
+                return {"ok": True, "data": {"message_id": f"om_{len(self.calls)}"}}
+
+        def _lark_msg(event_id: int, text: str, *, root_id: str = "") -> dict:
+            message = {
+                "message_id": f"om_msg_{event_id}",
+                "chat_id": "oc_chat",
+                "message_type": "text",
+                "content": json.dumps({"text": text}, ensure_ascii=False),
+            }
+            if root_id:
+                message["root_id"] = root_id
+            return {
+                "event_id": f"evt-{event_id}",
+                "event": {
+                    "message": message,
+                    "sender": {"sender_id": {"open_id": "ou_user"}, "sender_type": "user"},
+                },
+            }
+
+        def _sent_texts(fake_api: _SeedableLarkApi) -> list[str]:
+            return [
+                str(payload.get("text", ""))
+                for method, payload in fake_api.calls
+                if method == "sendMessage"
+            ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "demo"
+            repo_dir.mkdir()
+            cfg = ChannelNativeConfig.from_env(
+                {
+                    "WALKCODE_PROFILE": "personal",
+                    "WALKCODE_CHANNEL": "lark",
+                    "WALKCODE_AGENT": "antigravity",
+                    "LARK_APP_ID": "cli_test",
+                    "LARK_APP_SECRET": "sec_test",
+                    "LARK_ALLOWED_CHAT_IDS": "oc_chat",
+                    "WALKCODE_STATE_PATH": str(Path(tmp) / "state.json"),
+                    "WALKCODE_CWD": tmp,
+                    "WALKCODE_WORKSPACE_ROOTS": tmp,
+                }
+            )
+            api = _SeedableLarkApi()
+            caps = TransportCapabilities(
+                structured_input=True,
+                structured_output=True,
+                permission_callback=True,
+                ask_user_question=False,
+                set_model=True,
+                resume_after_complete=True,
+                external_tui_takeover=True,
+            )
+            transport = FakeAgentTransport("antigravity_acp", caps)
+            runtime = ChannelNativeRuntime.from_config(
+                cfg,
+                lark_api=api,
+                transports={"antigravity_acp": transport},
+            )
+
+            # Root /goal starts a new session and normalizes @bot / uppercase.
+            res_goal = await runtime.process_channel_event(
+                _lark_msg(10, "/GOAL@bot finish the refactor")
+            )
+            self.assertTrue(res_goal.accepted)
+            self.assertEqual(len(transport.submitted_turns), 1)
+            self.assertEqual(transport.submitted_turns[0].text, "/goal finish the refactor")
+
+            # Root /compact is still rejected because it needs an existing session.
+            res_compact = await runtime.process_channel_event(_lark_msg(11, "/compact"))
+            self.assertTrue(res_compact.accepted)
+            self.assertEqual(res_compact.reason, "unknown_slash_command")
+            self.assertEqual(len(transport.submitted_turns), 1)
+            self.assertIn("已有会话话题", _sent_texts(api)[-1])
+
+            # /repo <dir> /GOAL@bot <task> also normalizes the slash command.
+            res_repo = await runtime.process_channel_event(
+                _lark_msg(12, "/repo demo /GOAL@bot add tests")
+            )
+            self.assertTrue(res_repo.accepted)
+            self.assertEqual(transport.submitted_turns[-1].text, "/goal add tests")
+
+            # Seeding prior thread context keeps /goal at position 0.
+            api.root_items["om_foreign_root"] = {
+                "message_id": "om_foreign_root",
+                "thread_id": "omt_foreign",
+                "msg_type": "text",
+                "sender_id": "ou_1",
+                "content": json.dumps({"text": "Background: CI is failing on lint"}),
+                "deleted": False,
+            }
+            api.thread_items["omt_foreign"] = [api.root_items["om_foreign_root"]]
+            res_seed = await runtime.process_channel_event(
+                _lark_msg(13, "/goal fix the CI issue", root_id="om_foreign_root")
+            )
+            self.assertTrue(res_seed.accepted)
+            seeded_text = transport.submitted_turns[-1].text
+            self.assertTrue(seeded_text.startswith("/goal fix the CI issue\n\n[话题已有讨论]\n"))
+            self.assertIn("Background: CI is failing on lint", seeded_text)
 
 
 class AntigravityTuiParityTests(unittest.IsolatedAsyncioTestCase):

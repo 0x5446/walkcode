@@ -7,6 +7,7 @@ import collections
 import contextlib
 import json
 import os
+import re
 import shutil
 import time
 import uuid
@@ -461,6 +462,16 @@ class AntigravityAcpClient:
                 future.set_exception(err)
 
 
+_ANTIGRAVITY_GOAL_MARKER_RE = re.compile(r"[ \t]*<!--\s*GOAL_[A-Z_]+\s*-->[ \t]*")
+
+
+def _clean_antigravity_text(text: str) -> str:
+    """Strip internal Antigravity /goal control comments from visible chat text."""
+    if "<!--" not in text:
+        return text
+    return _ANTIGRAVITY_GOAL_MARKER_RE.sub("", text)
+
+
 def _format_acp_tool_summary(tool_name: str, title: str, raw_input: Any) -> str:
     if isinstance(raw_input, dict):
         for key in ("CommandLine", "command", "Path", "TargetFile", "path", "Query", "query", "Url", "url"):
@@ -821,23 +832,29 @@ class AntigravityAcpTransport:
     ):
         queue = self.client.queue_for(conv_id)
         text_buf: list[str] = []
+        saw_usage_after_text = False
+        last_flushed_narration = ""
         tool_meta: dict[str, dict[str, Any]] = {}
         started_tools: set[str] = set()
         quiet_since = time.monotonic()
 
         def _flush_narration() -> AgentEvent | None:
+            nonlocal saw_usage_after_text, last_flushed_narration
+            saw_usage_after_text = False
             if not text_buf:
                 return None
-            combined = "".join(text_buf).strip()
+            combined = _clean_antigravity_text("".join(text_buf)).strip()
             text_buf.clear()
             if not combined:
                 return None
+            last_flushed_narration = combined
             return AgentEvent(
                 AgentEventType.TURN_NARRATION,
                 {"text": combined, "conversation_id": conv_id},
             )
 
         def _translate_message(message: dict[str, Any]) -> list[AgentEvent]:
+            nonlocal saw_usage_after_text
             method = str(message.get("method", "") or "")
             params = message.get("params") if isinstance(message.get("params"), dict) else {}
             out: list[AgentEvent] = []
@@ -860,13 +877,26 @@ class AntigravityAcpTransport:
                 if isinstance(content, dict) and content.get("type") == "text":
                     chunk = str(content.get("text", "") or "")
                     if chunk:
+                        if saw_usage_after_text:
+                            narration = _flush_narration()
+                            if narration is not None:
+                                out.append(narration)
                         text_buf.append(chunk)
                 return out
             if update_type == "agent_thought_chunk":
+                # A thought chunk after a usage_update marks a new internal
+                # iteration (e.g. /goal continuation), so flush the prior
+                # iteration's narration immediately instead of holding it.
+                if saw_usage_after_text:
+                    narration = _flush_narration()
+                    if narration is not None:
+                        out.append(narration)
                 # Keep silence timer alive without spamming internal thoughts into chat.
                 return out
             if update_type == "usage_update":
                 self._session_usage_updates[conv_id] = dict(update)
+                if text_buf:
+                    saw_usage_after_text = True
                 return out
             if update_type == "config_option_update":
                 opts = update.get("configOptions")
@@ -1005,9 +1035,21 @@ class AntigravityAcpTransport:
                             },
                         )
                         return
-                    final_text = "".join(text_buf)
+                    raw_final = "".join(text_buf)
                     text_buf.clear()
-                    if final_text.strip():
+                    final_text = _clean_antigravity_text(raw_final).strip()
+                    if not final_text and _ANTIGRAVITY_GOAL_MARKER_RE.search(raw_final):
+                        # Final /goal iteration emitted only a control marker
+                        # (e.g. <!-- GOAL_COMPLETE -->): preserve the last full
+                        # narration as the reliable final bubble instead of
+                        # leaving only a 600-char progress card or EMPTY_TURN_NOTICE.
+                        if last_flushed_narration:
+                            final_text = last_flushed_narration
+                        elif "GOAL_CANCELLED" in raw_final:
+                            final_text = "已取消 /goal。"
+                        else:
+                            final_text = "✅ /goal 已完成。"
+                    if final_text:
                         yield AgentEvent(
                             AgentEventType.TURN_DELTA,
                             {
