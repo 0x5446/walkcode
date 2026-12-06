@@ -944,6 +944,7 @@ class ChannelNativeRuntime:
                 },
             )
             return SubmitResult(True, "repo_command_usage")
+        task_text = _agent_command_text(self.config.agent, task_text)
         task_inbound = replace(inbound, text=task_text)
         if channel.capabilities().topic_sessions:
             task_inbound = await self._place_new_session(channel, task_inbound)
@@ -1323,10 +1324,16 @@ class ChannelNativeRuntime:
         if not log:
             return inbound
         request = str(inbound.text or "").strip()
-        return replace(
-            inbound,
-            text=f"[话题已有讨论]\n{log}\n\n[本次请求]\n{request}" if request else f"[话题已有讨论]\n{log}",
-        )
+        if request and _is_agent_session_starter_command(request, self.config.agent):
+            # Keep the native slash command at position 0 so the agent still
+            # recognizes it (e.g. Antigravity's /goal, /plan, /boost) while
+            # receiving the prior thread discussion as part of the prompt.
+            seeded = f"{request}\n\n[话题已有讨论]\n{log}"
+        elif request:
+            seeded = f"[话题已有讨论]\n{log}\n\n[本次请求]\n{request}"
+        else:
+            seeded = f"[话题已有讨论]\n{log}"
+        return replace(inbound, text=seeded)
 
     def _ingress_channel(self) -> ChannelAdapter:
         kind = self.config.channel.kind
@@ -1420,7 +1427,11 @@ class ChannelNativeRuntime:
                     self.save_state()
                     return SubmitResult(True, "agent_selector_rejected")
                 unknown_slash = _unknown_slash_command(inbound, self.config.agent)
-                if unknown_slash and self._resolve_command_session(inbound) is None:
+                if (
+                    unknown_slash
+                    and self._resolve_command_session(inbound) is None
+                    and not _is_agent_session_starter_command(inbound.text, self.config.agent)
+                ):
                     await channel.send_view(
                         reply_binding,
                         {
@@ -4400,7 +4411,33 @@ _ANTIGRAVITY_NATIVE_COMMANDS = [
     {"command": "goal", "description": "Antigravity: run until the specified goal is finished"},
     {"command": "grill-me", "description": "Antigravity: interactive interview to align on a plan"},
     {"command": "boost", "description": "Antigravity: deep thinking and rigorous verification"},
+    {"command": "teamwork", "description": "Antigravity: invoke a team of agents for large projects"},
+    {"command": "browser", "description": "Antigravity: invoke a browser agent for web tasks"},
+    {"command": "schedule", "description": "Antigravity: run an instruction on a timer or schedule"},
 ]
+
+# Agent-native slash commands that launch a task and are valid as the first
+# message of a brand-new session (not restricted to an existing topic).
+_AGENT_SESSION_STARTER_COMMANDS: dict[str, frozenset[str]] = {
+    "antigravity": frozenset({
+        "goal",
+        "plan",
+        "boost",
+        "grill-me",
+        "teamwork",
+        "browser",
+        "schedule",
+    }),
+}
+
+
+def _is_agent_session_starter_command(text: str, agent: str) -> bool:
+    stripped = str(text or "").lstrip()
+    if not stripped.startswith("/"):
+        return False
+    command = stripped.split(None, 1)[0]
+    name = command[1:].split("@", 1)[0].lower().replace("_", "-")
+    return name in _AGENT_SESSION_STARTER_COMMANDS.get(str(agent or "").strip().lower(), frozenset())
 
 
 def _command_menu(agent: str) -> list[dict[str, str]]:
@@ -4427,6 +4464,8 @@ def _command_menu(agent: str) -> list[dict[str, str]]:
 def _agent_command_aliases(agent: str) -> dict[str, str]:
     if agent == "claude":
         return {"security_review": "security-review"}
+    if agent == "antigravity":
+        return {"grill_me": "grill-me"}
     return {}
 
 
@@ -4434,16 +4473,27 @@ def _agent_command_text(agent: str, text: str) -> str:
     stripped = str(text or "")
     if not stripped.strip().startswith("/"):
         return stripped
-    leading = stripped[: len(stripped) - len(stripped.lstrip())]
-    body = stripped.lstrip()
-    command, sep, argument = body.partition(" ")
+    leading_len = len(stripped) - len(stripped.lstrip())
+    leading = stripped[:leading_len]
+    body = stripped[leading_len:]
+    idx = 0
+    while idx < len(body) and not body[idx].isspace():
+        idx += 1
+    command = body[:idx]
+    tail = body[idx:]
     name, suffix = command[1:].split("@", 1)[0], ""
     if "@" in command:
         suffix = "@" + command[1:].split("@", 1)[1]
     mapped = _agent_command_aliases(agent).get(name.lower())
+    if agent == "antigravity":
+        # Antigravity ACP expects lowercase slash command names with no @bot suffix.
+        canonical = mapped or name.lower()
+        if canonical == name and not suffix:
+            return stripped
+        return f"{leading}/{canonical}{tail}"
     if not mapped:
         return stripped
-    return f"{leading}/{mapped}{suffix}{sep}{argument}"
+    return f"{leading}/{mapped}{suffix}{tail}"
 
 
 def _commands_help_text(agent: str) -> str:
