@@ -1,12 +1,12 @@
 [project]
 name = "walkcode"
-version = "0.14.47"
-description = "Channel-native Lark/Feishu runtime for Claude Code and Codex"
+version = "0.15.0"
+description = "Channel-native Lark/Feishu runtime for Claude Code, Codex, and Antigravity"
 readme = "README.md"
 requires-python = ">=3.13"
 license = {text = "MIT"}
 authors = [{name = "0x5446"}]
-keywords = ["claude-code", "codex", "agent", "human-in-the-loop", "lark", "feishu", "remote"]
+keywords = ["claude-code", "codex", "antigravity", "agent", "human-in-the-loop", "lark", "feishu", "remote"]
 classifiers = [
     "Operating System :: MacOS",
     "Programming Language :: Python :: 3",

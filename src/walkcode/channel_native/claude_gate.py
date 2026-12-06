@@ -64,13 +64,25 @@ DECISION_POLL_INTERVAL_SECONDS = 0.25
 # stale means no walkcode service is consuming the spool.
 HEARTBEAT_FRESH_SECONDS = 45.0
 
-ASK_USER_TOOL_NAMES = frozenset({"AskUserQuestion", "ask_user_question"})
+ASK_USER_TOOL_NAMES = frozenset({"AskUserQuestion", "ask_user_question", "ask_question"})
 
 # Tools that reliably trigger a native permission prompt when no allow rule
 # covers them. Everything outside this set (internal tools, read-only tools)
 # stays on the native flow so the gate never adds approvals that the terminal
 # would not have asked for.
 DEFAULT_GATE_TOOLS = frozenset({"Bash", "Edit", "Write", "MultiEdit", "NotebookEdit"})
+ANTIGRAVITY_DEFAULT_GATE_TOOLS = frozenset(
+    {
+        "run_command",
+        "write_file",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+        "notebook_edit",
+        "call_mcp_tool",
+    }
+)
 _EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 
 KIND_PERMISSION = "permission"
@@ -392,29 +404,19 @@ def _allow_rule_covers(rule: str, tool_name: str, tool_input: dict[str, Any]) ->
     return command.strip() == pattern
 
 
-def should_gate(
+def _classify_prompt_tool(
     *,
     tool_name: str,
     tool_input: dict[str, Any],
     permission_mode: str = "",
     allow_rules: list[str] | None = None,
-    gate_mode: str = "auto",
+    ask_only: bool = False,
     gate_tools: list[str] | None = None,
 ) -> str:
-    """Return the gate kind for this tool call, or "" for the native flow.
-
-    AskUserQuestion is always intercepted (it exists to reach the human, and
-    the human may only be on the channel side). Permission gating targets the
-    tools that would native-prompt: the configured gate set plus ``mcp__*``,
-    minus anything the profile's allow rules or permission mode auto-approve.
-    """
-    mode = str(gate_mode or "auto").strip().lower()
-    if mode == "off":
-        return ""
     name = str(tool_name or "")
     if name in ASK_USER_TOOL_NAMES:
         return KIND_ASK_USER
-    if mode == "ask_only":
+    if ask_only:
         return ""
     permission_mode = str(permission_mode or "").strip()
     # bypassPermissions auto-allows and plan's engine handles its own gating,
@@ -424,7 +426,7 @@ def should_gate(
     if permission_mode in {"bypassPermissions", "plan"}:
         return ""
     gated_names = set(gate_tools) if gate_tools else set(DEFAULT_GATE_TOOLS)
-    if name not in gated_names and not name.startswith("mcp__"):
+    if name not in gated_names and not name.startswith("mcp__") and not name.startswith("mcp_"):
         return ""
     if permission_mode == "acceptEdits" and name in _EDIT_TOOLS:
         return ""
@@ -432,6 +434,59 @@ def should_gate(
         if _allow_rule_covers(rule, name, tool_input):
             return ""
     return KIND_PERMISSION
+
+
+def should_gate(
+    *,
+    tool_name: str,
+    tool_input: dict[str, Any],
+    permission_mode: str = "",
+    allow_rules: list[str] | None = None,
+    gate_mode: str = "auto",
+    gate_tools: list[str] | None = None,
+) -> str:
+    """Return the blocking gate kind for this tool call, or "" for the native flow.
+
+    In ``tui_first`` mode the PreToolUse hook NEVER blocks (the TUI pops its
+    native prompt immediately with zero delay, and WalkCode sends a debounced
+    notification + takeover card to the channel via ``should_notify_tui_wait``).
+    """
+    mode = str(gate_mode or "auto").strip().lower()
+    if mode in {"off", "tui_first"}:
+        return ""
+    return _classify_prompt_tool(
+        tool_name=tool_name,
+        tool_input=tool_input,
+        permission_mode=permission_mode,
+        allow_rules=allow_rules,
+        ask_only=(mode == "ask_only"),
+        gate_tools=gate_tools,
+    )
+
+
+def should_notify_tui_wait(
+    *,
+    tool_name: str,
+    tool_input: dict[str, Any],
+    permission_mode: str = "",
+    allow_rules: list[str] | None = None,
+    gate_mode: str = "auto",
+    gate_tools: list[str] | None = None,
+) -> str:
+    """Return ``permission`` / ``ask_user_question`` when ``tui_first`` should
+    schedule a debounced Feishu waiting+takeover notification card, else "".
+    """
+    mode = str(gate_mode or "auto").strip().lower()
+    if mode != "tui_first":
+        return ""
+    return _classify_prompt_tool(
+        tool_name=tool_name,
+        tool_input=tool_input,
+        permission_mode=permission_mode,
+        allow_rules=allow_rules,
+        ask_only=False,
+        gate_tools=gate_tools,
+    )
 
 
 def profile_allow_rules(config_dir: str | Path) -> list[str]:
@@ -479,6 +534,39 @@ def pre_tool_use_output(
     output["permissionDecision"] = "deny"
     output["permissionDecisionReason"] = str(decision.get("reason", "") or "Denied via WalkCode")
     return {"hookSpecificOutput": output}
+
+
+def antigravity_pre_tool_use_output(
+    kind: str,
+    decision: dict[str, Any],
+    tool_input: dict[str, Any],
+) -> dict[str, Any]:
+    """Map a gate decision to Antigravity ``PreToolUse`` hook stdout JSON.
+
+    Antigravity ``PreToolUse`` requires a ``decision`` field (empty ``{}`` is
+    treated as fail-closed deny).  Per https://antigravity.google/docs/hooks.md:
+
+    - ``"allow"`` delegates to the next hook or default policy (abstain/pass).
+    - ``"ask"`` hands an unanswered gate timeout off to the native terminal
+      prompt (respecting Always Allow settings) so the TUI visibly prompts when
+      the Feishu card flips to "handed off to terminal".
+    - ``"auto_approve"`` approves a tool call that would otherwise prompt.
+    - ``"deny"`` blocks execution with ``reason``.
+    """
+    action = str((decision or {}).get("action", "") or "deny")
+    if action == "pass":
+        if str((decision or {}).get("reason", "") or "") == "gate_timeout_fallback_to_native":
+            return {
+                "decision": "ask",
+                "reason": "Feishu approval timed out; confirm in terminal.",
+            }
+        return {"decision": "allow"}
+    if action in {"allow", "allow_once", "accept", "acceptForSession", "always_allow"}:
+        return {"decision": "auto_approve"}
+    return {
+        "decision": "deny",
+        "reason": str(decision.get("reason", "") or "Denied via WalkCode"),
+    }
 
 
 def timeout_decision(kind: str) -> dict[str, Any]:

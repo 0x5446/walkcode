@@ -371,7 +371,7 @@ def _session_is_external_tui_takeover_candidate(session: Session) -> bool:
     return any(str(ref.get("source", "")) == "native_tui_hook" for ref in refs)
 
 
-_STRUCTURED_TRANSPORT_KINDS = frozenset({"claude_headless", "codex_app_server"})
+_STRUCTURED_TRANSPORT_KINDS = frozenset({"claude_headless", "codex_app_server", "antigravity_acp"})
 # Stops that a later channel message is allowed to undo (ADR 0054). All three
 # are INVOLUNTARY from the conversation's point of view: the runtime went away,
 # a revival attempt did not land, or /reload deliberately cycled the backend
@@ -388,11 +388,12 @@ _CHANNEL_REVIVAL_STOP_REASONS = frozenset(
 _AGENT_SESSION_ID_KEYS = {
     "claude_headless": ("agent_session_id", "claude_session_id", "resume", "session_id"),
     "codex_app_server": ("thread_id", "codex_thread_id", "conversation_id", "session_id"),
+    "antigravity_acp": ("conversation_id", "conversationId", "agent_session_id", "session_id"),
 }
 # WalkCode's own ledger ids (Orchestrator `sess-<uuid4 hex>`, TUI-observed
 # `tui-<agent>-<12 hex>`). Claude refs carry `session_id: sess-...` next to the
 # agent id; no agent has ever heard of it.
-_WALKCODE_SESSION_ID_RE = re.compile(r"sess-[0-9a-f]{32}|tui-(?:claude|codex)-[0-9a-f]{12}")
+_WALKCODE_SESSION_ID_RE = re.compile(r"sess-[0-9a-f]{32}|tui-(?:claude|codex|antigravity)-[0-9a-f]{12}")
 
 
 def agent_session_id(transport_kind: str, ref: dict[str, Any]) -> str:
@@ -426,7 +427,12 @@ def _durable_resume_ref(session: Session) -> dict[str, Any]:
     identity = agent_session_id(session.transport_kind, ref)
     if not identity:
         return {}
-    ref["agent_session_id" if session.transport_kind == "claude_headless" else "thread_id"] = identity
+    identity_key = {
+        "claude_headless": "agent_session_id",
+        "codex_app_server": "thread_id",
+        "antigravity_acp": "conversation_id",
+    }.get(session.transport_kind, "thread_id")
+    ref[identity_key] = identity
     return ref
 
 

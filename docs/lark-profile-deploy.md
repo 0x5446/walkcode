@@ -29,6 +29,7 @@ walkcode 实例、agent profile 一眼对上；walkcode 实例名仍是 `<profil
 |---|---|---|---|
 | Claude (vertex_plaud-agent) | `cli_aac0e4cd5238dcc2` | 个人飞书 | personal-claude |
 | Codex (commandcode) | `cli_aac0da7b7df8dcdc` | 个人飞书 | personal-codex |
+| Antigravity (agy) | `cli_ab9e83ef1fb8dcc9` | 个人飞书 | personal-antigravity |
 | Codex (bfjdfhnf) | `cli_aa327cd13a789be2` | 个人飞书 | bfjdfhnf-codex |
 | Claude (claude.ai_plaud) | `cli_a923ce0377f8dcc5` | Plaud | work-claude |
 | Claude (llm-proxy) | `cli_aac2d3ddac7a5ce3` | Plaud | work2-claude（原名 ccp） |
@@ -44,6 +45,7 @@ Lark 免费租户 API 额度为每月 10000 次调用，耗尽后（错误码 99
 |---|---|---|
 | Claude (vertex_plaud-agent)（原名 Claude Code） | `cli_aac0e4cd5238dcc2` | personal-claude |
 | Codex (commandcode)（原名 Codex） | `cli_aac0da7b7df8dcdc` | personal-codex |
+| Antigravity (agy) | `cli_ab9e83ef1fb8dcc9` | personal-antigravity |
 
 app 配置与第 1 节清单完全一致（Bot 能力 + 4 scope + 长连接事件/回调 +
 发布版本；个人版租户发版免审核、即时生效）。
@@ -189,11 +191,19 @@ claude 的 **PreToolUse 例外**：飞书审批/提问卡（ADR 0046 v2 / ADR 00
 }]}]
 ```
 
-gate 行为：AskUserQuestion 与会原生弹权限的工具（Bash/Edit/Write 等，减去
-allow 规则命中）在 TUI 会话上变成飞书卡片，hook 阻塞等点卡；飞书超时没答则
-弃权，终端弹原生对话框、卡片翻面「已转到终端」。walkcode 服务没在跑时 hook
-自动弃权、终端原生提示照旧。调参：`WALKCODE_CLAUDE_GATE_MODE=auto|off|ask_only`、
-`WALKCODE_CLAUDE_GATE_TIMEOUT`、`WALKCODE_CLAUDE_GATE_TOOLS`。
+gate 行为：
+- **`tui_first`（推荐，Claude 与 Antigravity 共用）**：`PreToolUse` 不阻塞，终端 TUI 0 延迟原生弹出权限或 `AskUserQuestion` / `ask_question` 卡片；若 `WALKCODE_TUI_PROMPT_NOTIFY_DELAY`（默认 `2.5s`）内未收到 `PostToolUse`，飞书会弹出带**选项 / 工具详情 + 一键接管**的卡片（`接管并允许` / `接管并拒绝` / `接管并提交回答` / `仅接管会话`）。在终端直接处理后飞书卡片自动翻面为「已在终端处理」；无需依赖阻塞 gate 超时。
+- **`auto` / `ask_only`（飞书优先阻塞模式）**：`AskUserQuestion` 与会原生弹权限的工具在 TUI 会话上变成阻塞式飞书审批卡，超时后弃权交回终端。walkcode 服务没在跑时 hook 自动弃权。
+调参：`WALKCODE_CLAUDE_GATE_MODE=tui_first|auto|off|ask_only`、`WALKCODE_ANTIGRAVITY_GATE_MODE=tui_first|auto|off|ask_only`、`WALKCODE_TUI_PROMPT_NOTIFY_DELAY=2.5`、`WALKCODE_*_GATE_TIMEOUT`、`WALKCODE_*_GATE_TOOLS`。
+
+**Antigravity (`agy`) 的 TUI 观测、接管与 PreToolUse gate**（与 Claude Code 同款单 master 乒乓）：
+在 `~/.gemini/config/hooks.json` 里配置 `walkcode` 组，将 `SessionStart`、`PreInvocation`、
+`PostToolUse`、`Stop` 指向 `--agent antigravity --defer`，将 `PreToolUse` 指向
+`--agent antigravity --gate`（`timeout: 1830`）。`agy acp --stdio` 与 `agy -p` 自动被
+进程树守卫忽略，不自观测；终端 `agy` 会话在飞书只读镜像，点接管卡自动终止 TUI 并经 ACP
+`session/resume` 接管，终端 `agy --resume <conversation_id>` 自动交还 TUI master。
+调参：`WALKCODE_ANTIGRAVITY_GATE_MODE=auto|off`、`WALKCODE_ANTIGRAVITY_GATE_TIMEOUT`、
+`WALKCODE_ANTIGRAVITY_GATE_TOOLS`。
 
 ## 3. Env 文件（×6）
 
@@ -215,11 +225,14 @@ allow 规则命中）在 TUI 会话上变成飞书卡片，hook 阻塞等点卡�
 白名单、`WALKCODE_CWD`、按需 `WALKCODE_WORKSPACE_ROOTS`（启用 `/repo`）。
 状态路径和 codex socket 不用写，按 profile 自动推导。
 
-另两个实例：work2-claude（`WALKCODE_PROFILE=work2`，Claude (llm-proxy)，
+另三个实例：work2-claude（`WALKCODE_PROFILE=work2`，Claude (llm-proxy)，
 `WALKCODE_CLAUDE_CONFIG_DIR=~/.claude-profiles/work2`）；bfjdfhnf-codex
 （`WALKCODE_PROFILE=bfjdfhnf`，Codex (bfjdfhnf) `cli_aa327cd13a789be2`，
 `WALKCODE_CODEX_HOME=~/.codex`，env `~/.walkcode/bfjdfhnf-codex.env`，launchd
-`com.walkcode.bfjdfhnf-codex`）。
+`com.walkcode.bfjdfhnf-codex`）；personal-antigravity
+（`WALKCODE_PROFILE=personal`，`WALKCODE_AGENT=antigravity`，Antigravity (agy) `cli_ab9e83ef1fb8dcc9`，
+`WALKCODE_ANTIGRAVITY_CLI_PATH=~/.local/bin/agy`，env `~/.walkcode/personal-antigravity.env`，launchd
+`com.walkcode.personal-antigravity`）。
 
 codex 实例的沙箱默认**跟随 codex profile 自己的 `sandbox_mode`**，walkcode 不插手。
 只有显式设 `WALKCODE_CODEX_SANDBOX=read-only|workspace-write|danger-full-access`

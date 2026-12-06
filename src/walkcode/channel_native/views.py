@@ -232,6 +232,69 @@ class ViewModelFactory:
             ],
         }
 
+    def tui_waiting_takeover_prompt(self, ctx: InteractionContext) -> dict[str, Any]:
+        """Build an actionable Feishu card for a TUI waiting on a prompt (``tui_first``).
+
+        Shows either the full AskUserQuestion options/form OR the pending tool
+        permission details, plus one-click Takeover actions so a remote user
+        can take over and answer/approve/deny in a single step.
+        """
+        takeover_only = {
+            "action": "takeover_only",
+            "label": "仅接管会话",
+            "token": self.interactions.create_callback_token(
+                ctx.interaction_id,
+                "takeover_only",
+                generation=ctx.generation,
+            ),
+        }
+        if ctx.questions:
+            base = self.ask_user_question_prompt(ctx)
+            actions = list(base.get("actions", []))
+            actions.append(takeover_only)
+            return {
+                "type": "tui_waiting_takeover",
+                "prompt_kind": "ask_user_question",
+                "interaction_id": ctx.interaction_id,
+                "session_id": ctx.session_id,
+                "generation": ctx.generation,
+                "tool_name": ctx.tool_name,
+                "tool_id": ctx.transport_request_id,
+                "questions": base["questions"],
+                "submit": base["submit"],
+                "takeover_only": takeover_only,
+                "actions": actions,
+            }
+        labels = {
+            "takeover_approve": "接管并允许",
+            "takeover_deny": "接管并拒绝",
+            "takeover_only": "仅接管会话",
+        }
+        actions = [
+            {
+                "action": action,
+                "label": labels.get(action, action.replace("_", " ").title()),
+                "token": self.interactions.create_callback_token(
+                    ctx.interaction_id,
+                    action,
+                    generation=ctx.generation,
+                ),
+            }
+            for action in ctx.actions
+        ]
+        return {
+            "type": "tui_waiting_takeover",
+            "prompt_kind": "permission",
+            "interaction_id": ctx.interaction_id,
+            "session_id": ctx.session_id,
+            "generation": ctx.generation,
+            "tool_name": ctx.tool_name,
+            "tool_input": dict(ctx.tool_input),
+            "tool_id": ctx.transport_request_id,
+            "high_risk": bool(ctx.high_risk),
+            "actions": actions,
+        }
+
     @staticmethod
     def takeover_progress(
         *,
@@ -449,6 +512,27 @@ def render_view_text(view_model: dict[str, Any]) -> str:
         if summary:
             rows.append(summary)
         rows.append("Answer in the terminal, or take over this session.")
+        return "\n".join(rows)
+    if view_type == "tui_waiting_takeover":
+        prompt_kind = str(view_model.get("prompt_kind", "") or "permission")
+        if prompt_kind == "ask_user_question":
+            rows = ["⏳ TUI is waiting for your answer (take over to reply from here):"]
+            for idx, q in enumerate(view_model.get("questions", []) or [], 1):
+                if isinstance(q, dict):
+                    prompt = str(q.get("prompt") or q.get("header") or f"Question {idx}")
+                    opts = [
+                        str(opt.get("label", ""))
+                        for opt in (q.get("options") or [])
+                        if isinstance(opt, dict) and opt.get("label")
+                    ]
+                    rows.append(f"{idx}. {prompt}" + (f" [{', '.join(opts)}]" if opts else ""))
+            return "\n".join(rows)
+        tool = str(view_model.get("tool_name", "") or "tool")
+        tool_input = view_model.get("tool_input")
+        rows = [f"⏳ TUI is waiting for permission: {tool}"]
+        if isinstance(tool_input, dict) and tool_input:
+            rows.append(str(tool_input)[:300])
+        rows.append("Confirm in terminal, or click Take over to approve/deny from here.")
         return "\n".join(rows)
     if view_type == "tool_progress":
         def _status_label(value: str) -> str:

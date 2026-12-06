@@ -86,6 +86,7 @@ _TURN_IN_FLIGHT_STATES = frozenset({"ACTIVE", "WAITING_PERMISSION", "WAITING_USE
 _SILENT_COMMANDS = {
     "claude_headless": frozenset({"/clear", "/compact"}),
     "codex_app_server": frozenset({"/compact"}),
+    "antigravity_acp": frozenset({"/compact"}),
 }
 
 # ADR 0058：worker 在回答已接受的提交前退出（API 故障窗、进程崩溃）时的
@@ -160,12 +161,16 @@ def compose_session_title(*, user_text: str = "", assistant_text: str = "") -> t
 
 
 def _external_claude_resume_ref(session: Session) -> dict[str, Any]:
-    """The Claude-native resume_ref of a TUI-observed session, if any.
+    """The Claude-native resume_ref of a TUI-observed session, if any."""
+    return _external_gated_tui_resume_ref(session, allowed_kinds=("claude_headless",))
 
-    TUI hooks store it nested as ``transport_ref["resume_ref"]`` with a
-    ``transport_kind`` discriminator; only claude sessions have PreToolUse
-    gate cards.
-    """
+
+def _external_gated_tui_resume_ref(
+    session: Session,
+    *,
+    allowed_kinds: tuple[str, ...] = ("claude_headless", "antigravity_acp"),
+) -> dict[str, Any]:
+    """The nested native resume_ref of a TUI-observed session with a PreToolUse gate."""
     refs: list[dict[str, Any]] = []
     if isinstance(session.transport_ref, dict):
         refs.append(session.transport_ref)
@@ -173,7 +178,7 @@ def _external_claude_resume_ref(session: Session) -> dict[str, Any]:
         refs.append(session.writer_owner.external_ref)
     for ref in refs:
         nested = ref.get("resume_ref")
-        if isinstance(nested, dict) and str(nested.get("transport_kind", "")) == "claude_headless":
+        if isinstance(nested, dict) and str(nested.get("transport_kind", "")) in allowed_kinds:
             return dict(nested)
     return {}
 
@@ -1694,7 +1699,7 @@ class Orchestrator:
         transport = self.transports.get(session.transport_kind)
         if transport is not None:
             return transport
-        if _session_is_external_tui_takeover_candidate(session) and _external_claude_resume_ref(session):
+        if _session_is_external_tui_takeover_candidate(session) and _external_gated_tui_resume_ref(session):
             return self.transports.get("claude_gate")
         return None
 
@@ -1759,29 +1764,51 @@ class Orchestrator:
                             authz_result = self.authz.can_submit(session.session_id, actor)
                             if not authz_result.allowed:
                                 result = SubmitResult(False, authz_result.reason)
-                        if result is None:
-                            transport = self._interaction_transport(session)
-                        if result is None and (
-                            transport is None or not transport.capabilities().ask_user_question
-                        ):
-                            result = SubmitResult(False, BlockedReason.CAPABILITY_DISABLED)
-                        if result is None:
-                            decision = self.interactions.answer_awaiting_other(
-                                key,
-                                actor=actor,
-                                text=inbound.text,
-                                current_generation=session.generation,
-                            )
-                            if decision.accepted:
-                                self._stamp_last_user_input(session, inbound.created_at)
-                                await self._handle_ask_user_decision(
-                                    session,
-                                    awaiting,
-                                    decision,
+                        if result is None and awaiting.kind == "tui_waiting_takeover":
+                            if self.authz is not None:
+                                authz_takeover = self.authz.can_takeover(session.session_id, actor)
+                                if not authz_takeover.allowed:
+                                    result = SubmitResult(False, authz_takeover.reason)
+                            if result is None:
+                                decision = self.interactions.answer_awaiting_other(
+                                    key,
                                     actor=actor,
-                                    idempotency_key=f"{inbound.event_id}:ask_user_answer",
+                                    text=inbound.text,
+                                    current_generation=session.generation,
                                 )
-                            result = SubmitResult(decision.accepted, decision.reason)
+                                if decision.accepted:
+                                    self._stamp_last_user_input(session, inbound.created_at)
+                                    await self._handle_tui_waiting_takeover_update(
+                                        session,
+                                        awaiting,
+                                        decision,
+                                        idempotency_key=f"{inbound.event_id}:tui_wait_other",
+                                    )
+                                result = SubmitResult(decision.accepted, decision.reason)
+                        else:
+                            if result is None:
+                                transport = self._interaction_transport(session)
+                            if result is None and (
+                                transport is None or not transport.capabilities().ask_user_question
+                            ):
+                                result = SubmitResult(False, BlockedReason.CAPABILITY_DISABLED)
+                            if result is None:
+                                decision = self.interactions.answer_awaiting_other(
+                                    key,
+                                    actor=actor,
+                                    text=inbound.text,
+                                    current_generation=session.generation,
+                                )
+                                if decision.accepted:
+                                    self._stamp_last_user_input(session, inbound.created_at)
+                                    await self._handle_ask_user_decision(
+                                        session,
+                                        awaiting,
+                                        decision,
+                                        actor=actor,
+                                        idempotency_key=f"{inbound.event_id}:ask_user_answer",
+                                    )
+                                result = SubmitResult(decision.accepted, decision.reason)
                     else:
                         resolution = self.sessions.resolve_active_binding(
                             key, revival_eligible=self._revival_transport_ready
@@ -2070,7 +2097,7 @@ class Orchestrator:
                     return SubmitResult(False, authz_result.reason)
             if transport is None or not transport.capabilities().ask_user_question:
                 return SubmitResult(False, BlockedReason.CAPABILITY_DISABLED)
-        elif ctx.kind == "takeover":
+        elif ctx.kind in {"takeover", "tui_waiting_takeover"}:
             if self.authz is not None:
                 authz_result = self.authz.can_takeover(ctx.session_id, actor)
                 if not authz_result.allowed:
@@ -2088,7 +2115,11 @@ class Orchestrator:
         # Lark form cards submit every field in one callback: fold the form
         # values into the pending answers before the submit token is decided.
         form_values = (inbound.callback or {}).get("form")
-        if ctx.kind == "ask_user_question" and isinstance(form_values, dict) and form_values:
+        if (
+            ctx.kind in {"ask_user_question", "tui_waiting_takeover"}
+            and isinstance(form_values, dict)
+            and form_values
+        ):
             self.interactions.apply_ask_user_form(
                 token, form_values, current_generation=session.generation
             )
@@ -2208,6 +2239,14 @@ class Orchestrator:
                 detail=detail,
             )
             return takeover_result
+        if decision.accepted and ctx.kind == "tui_waiting_takeover":
+            return await self._handle_tui_waiting_takeover_callback(
+                inbound,
+                session,
+                ctx,
+                decision,
+                actor=actor,
+            )
         if decision.accepted and ctx.kind == "model_choice":
             model = str((decision.decision or {}).get("action", ""))
             result = await self.set_session_model(session.session_id, actor=actor, model=model)
@@ -3176,6 +3215,313 @@ class Orchestrator:
         await self.refresh_session_status_card(session)
         return True
 
+    async def post_tui_waiting_takeover_prompt(
+        self,
+        session_id: str,
+        *,
+        tool_id: str,
+        prompt_kind: str,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        high_risk: bool = False,
+    ) -> str | None:
+        """Post an actionable TUI-waiting + Takeover card (``tui_first`` mode)."""
+        try:
+            session = self.sessions.get(session_id)
+        except KeyError:
+            return None
+        if (
+            session.channel_binding is None
+            or session.status == "stopped"
+            or not session.writer_owner
+            or session.writer_owner.kind != "external_tui"
+        ):
+            return None
+        if tool_id:
+            for existing in self.interactions._interactions.values():
+                if (
+                    existing.kind == "tui_waiting_takeover"
+                    and existing.session_id == session.session_id
+                    and existing.generation == session.generation
+                    and existing.transport_request_id == tool_id
+                    and existing.decision is None
+                ):
+                    return existing.interaction_id
+        questions = (
+            _ClaudePermissionBridge._map_ask_questions(tool_input)
+            if prompt_kind == "ask_user_question"
+            else []
+        )
+        ctx = self.interactions.register_tui_waiting_takeover(
+            session_id=session.session_id,
+            generation=session.generation,
+            prompt_kind=prompt_kind,
+            tool_name=tool_name,
+            tool_input=tool_input,
+            tool_id=tool_id,
+            questions=questions,
+            high_risk=high_risk,
+        )
+        view = ViewModelFactory(self.interactions).tui_waiting_takeover_prompt(ctx)
+        session.lifecycle_state = (
+            "WAITING_USER" if prompt_kind == "ask_user_question" else "WAITING_PERMISSION"
+        )
+        session.last_event_seq += 1
+        session.last_progress_at = self._now()
+        session.last_progress_event = f"tui_waiting:{tool_name or prompt_kind}"
+        await self._send_session_view(
+            session,
+            view,
+            idempotency_key=f"tui_wait:{ctx.transport_request_id}",
+        )
+        await self.refresh_session_status_card(session)
+        return ctx.interaction_id
+
+    async def retire_tui_waiting_cards(
+        self,
+        session_id: str,
+        *,
+        tool_id: str = "",
+        detail: str = "已在终端处理。",
+    ) -> int:
+        """Retire open ``tui_waiting_takeover`` cards resolved in the terminal."""
+        try:
+            session = self.sessions.get(session_id)
+        except KeyError:
+            return 0
+        settled = self.interactions.settle_tui_waiting(session_id, tool_id=tool_id)
+        if not settled:
+            return 0
+        binding = session.channel_binding
+        channel = self.channels.get(binding.channel_kind) if binding is not None else None
+        for ctx in settled:
+            if channel is None or binding is None or not channel.capabilities().editable_message:
+                continue
+            key = f"{session_id}:{ctx.generation}:tui_wait:{ctx.transport_request_id}"
+            message_id = self.outbox.sent_message_id(key)
+            if not message_id:
+                continue
+            view = ViewModelFactory.decision_result(
+                kind="ask_user_question" if ctx.questions else "permission",
+                tool_name=ctx.tool_name,
+                action="terminal",
+                detail=detail,
+            )
+            try:
+                await channel.edit_view(binding, message_id, view)
+            except Exception as exc:
+                _log_degrade(
+                    "tui_wait_card_retire_edit_failed",
+                    session_id=session_id,
+                    tool_id=ctx.transport_request_id,
+                    message_id=message_id,
+                    error=exc,
+                )
+        if (
+            session.writer_owner
+            and session.writer_owner.kind == "external_tui"
+            and session.lifecycle_state in {"WAITING_PERMISSION", "WAITING_USER"}
+        ):
+            session.lifecycle_state = "EXTERNAL_OBSERVED_READONLY"
+            await self.refresh_session_status_card(session)
+        return len(settled)
+
+    async def _handle_tui_waiting_takeover_update(
+        self,
+        session: Session,
+        ctx: InteractionContext,
+        decision: DecisionResult,
+        *,
+        idempotency_key: str,
+        edit_card: InboundEvent | None = None,
+    ) -> None:
+        action = str((decision.decision or {}).get("action", ""))
+        if action == "awaiting_other":
+            q_idx = int((decision.decision or {}).get("question_index", 0))
+            prompt = str(ctx.questions[q_idx].get("prompt", "")) if q_idx < len(ctx.questions) else ""
+            await self._send_session_view(
+                session,
+                {"type": "text", "text": f"请直接回复你的答案（问题：{prompt}）"},
+                idempotency_key=f"{idempotency_key}:awaiting_other",
+            )
+            return
+        if action == "incomplete":
+            missing = (decision.decision or {}).get("missing", [])
+            nums = ", ".join(str(int(i) + 1) for i in missing) if isinstance(missing, list) else ""
+            await self._send_session_view(
+                session,
+                {"type": "text", "text": f"还有未回答的问题（第 {nums} 题），请全部选择后再提交。"},
+                idempotency_key=f"{idempotency_key}:incomplete",
+            )
+            return
+        view = ViewModelFactory(self.interactions).tui_waiting_takeover_prompt(ctx)
+        binding = session.channel_binding
+        channel = self.channels.get(binding.channel_kind) if binding is not None else None
+        if (
+            edit_card is not None
+            and edit_card.message_id
+            and binding is not None
+            and channel is not None
+            and channel.capabilities().editable_message
+        ):
+            try:
+                if await channel.edit_view(binding, edit_card.message_id, view):
+                    return
+            except Exception:
+                pass
+        await self._send_session_view(session, view, idempotency_key=idempotency_key)
+
+    @staticmethod
+    def _compose_tui_waiting_takeover_text(
+        ctx: InteractionContext,
+        decision: dict[str, Any],
+    ) -> str:
+        action = str(decision.get("action", "") or "")
+        if action == "takeover_only":
+            return ""
+        if action == "answers":
+            lines = ["[已从终端接管并回答刚才的问题]"]
+            answers = decision.get("answers", {}) if isinstance(decision.get("answers"), dict) else {}
+            for idx, q in enumerate(ctx.questions):
+                prompt = str(q.get("prompt") or q.get("header") or f"问题 {idx + 1}")
+                ans = answers.get(idx, ctx.answers.get(idx))
+                if isinstance(ans, list):
+                    ans_text = ", ".join(str(v) for v in ans)
+                else:
+                    ans_text = str(ans or "")
+                if ans_text:
+                    lines.append(f"- {prompt}: {ans_text}")
+            lines.append("请基于以上回答继续执行刚才的任务。")
+            return "\n".join(lines)
+        tool_name = str(ctx.tool_name or "tool")
+        summary_detail = ""
+        if isinstance(ctx.tool_input, dict) and ctx.tool_input:
+            for key in ("CommandLine", "command", "Path", "file_path", "TargetFile", "path"):
+                val = ctx.tool_input.get(key)
+                if isinstance(val, str) and val.strip():
+                    summary_detail = f": {val.strip()[:200]}"
+                    break
+        if action == "takeover_approve":
+            return (
+                f"[已从终端接管并批准] 我同意执行刚才在终端等待确认的操作"
+                f"（{tool_name}{summary_detail}），请继续执行刚才被中断的步骤。"
+            )
+        if action == "takeover_deny":
+            return (
+                f"[已从终端接管并拒绝] 不要执行刚才在终端等待确认的操作"
+                f"（{tool_name}{summary_detail}），请跳过它并说明替代方案或等待进一步指示。"
+            )
+        return ""
+
+    async def _handle_tui_waiting_takeover_callback(
+        self,
+        inbound: InboundEvent,
+        session: Session,
+        ctx: InteractionContext,
+        decision: DecisionResult,
+        *,
+        actor: ActorRef,
+    ) -> SubmitResult:
+        decision_dict = dict(decision.decision or {})
+        action = str(decision_dict.get("action", "") or "")
+        if action in {"update", "awaiting_other", "incomplete"}:
+            await self._handle_tui_waiting_takeover_update(
+                session,
+                ctx,
+                decision,
+                idempotency_key=f"{inbound.event_id}:tui_wait_update",
+                edit_card=inbound,
+            )
+            return SubmitResult(True)
+        if not _session_is_external_tui_takeover_candidate(session):
+            await self._flip_decided_card(
+                inbound,
+                kind="takeover",
+                action="stale",
+                detail="该会话已不在终端观察状态，本卡片已失效。",
+            )
+            return SubmitResult(False, BlockedReason.NOT_EXTERNAL_TUI)
+        followup_text = self._compose_tui_waiting_takeover_text(ctx, decision_dict)
+        try:
+            if not followup_text:
+                tx = self.sessions.request_takeover_only(
+                    session.session_id,
+                    requested_by=actor,
+                    generation=session.generation,
+                )
+            else:
+                blocked_res = self.sessions.block_input(
+                    session.session_id,
+                    actor=actor,
+                    turn=TurnInput(text=followup_text),
+                    generation=session.generation,
+                )
+                if not blocked_res.blocked_input_id:
+                    return SubmitResult(False, blocked_res.reason or "takeover_block_failed")
+                tx = self.sessions.request_takeover(
+                    session.session_id,
+                    blocked_res.blocked_input_id,
+                    requested_by=actor,
+                    generation=session.generation,
+                )
+        except TakeoverError as exc:
+            await self._flip_decided_card(
+                inbound,
+                kind="takeover",
+                action="stale",
+                detail=f"接管未完成（{exc.reason}）。",
+            )
+            return SubmitResult(False, exc.reason)
+        takeover_ctx = self.interactions.register_takeover(
+            session_id=session.session_id,
+            generation=tx.requested_generation,
+            takeover_id=tx.takeover_id,
+            blocked_input_id=tx.blocked_input_id,
+        )
+        try:
+            takeover_result = await self._handle_takeover_decision(
+                session,
+                takeover_ctx,
+                DecisionResult(True, decision={"action": "takeover_and_send"}),
+                actor=actor,
+            )
+        except Exception:
+            await self._flip_decided_card(
+                inbound,
+                kind="takeover",
+                action="stale",
+                detail="接管过程中出错，本卡片已失效。",
+            )
+            raise
+        if takeover_result.accepted:
+            if action == "answers":
+                detail = f"已接管并提交回答：{_format_ask_answers(ctx)}"
+                card_kind = "ask_user_question"
+            elif action == "takeover_approve":
+                detail = f"已接管并允许执行 {ctx.tool_name}"
+                card_kind = "permission"
+            elif action == "takeover_deny":
+                detail = f"已接管并拒绝 {ctx.tool_name}"
+                card_kind = "permission"
+            else:
+                detail = "已接管会话"
+                card_kind = "takeover"
+            await self._flip_decided_card(
+                inbound,
+                kind=card_kind,
+                tool_name=ctx.tool_name,
+                action=action,
+                detail=detail,
+            )
+        else:
+            await self._flip_decided_card(
+                inbound,
+                kind="takeover",
+                action="stale",
+                detail=f"接管未完成（{takeover_result.reason or 'failed'}）。",
+            )
+        return takeover_result
+
     async def _drain_events(
         self,
         session: Session,
@@ -3585,6 +3931,14 @@ class Orchestrator:
             )
             if agent_session_id:
                 session.transport_ref["agent_session_id"] = agent_session_id
+        elif session.transport_kind == "antigravity_acp":
+            conversation_id = str(
+                event.payload.get("conversation_id")
+                or event.payload.get("agent_session_id")
+                or ""
+            )
+            if conversation_id:
+                session.transport_ref["conversation_id"] = conversation_id
         thread_id = str(event.payload.get("thread_id") or "")
         if thread_id:
             session.transport_ref["thread_id"] = thread_id

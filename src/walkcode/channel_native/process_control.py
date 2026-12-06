@@ -25,7 +25,9 @@ from .models import ControlResult, _log_degrade
 # A bare `claude` + in-TUI /resume carries NO id and can never be found by
 # argv scanning — that gap is closed by the post-takeover hook sentinel in
 # channel_native_runtime, not by widening this regex further.
-_TERMINATE_SESSION_ID_RE = re.compile(r"--(?:session-id|resume)[ =]([0-9a-fA-F-]{8,64})")
+_TERMINATE_SESSION_ID_RE = re.compile(
+    r"(?:--(?:session-id|resume|conversation)|-r)[ =]([0-9a-fA-F-]{8,64})"
+)
 
 
 def _terminate_ref_session_id(ref: dict[str, Any]) -> str:
@@ -91,8 +93,74 @@ def _command_is_codex_tui_process(command: str) -> bool:
     return _command_executable_basename(value) == "codex"
 
 
+_ANTIGRAVITY_NON_TUI_SUBCOMMANDS = frozenset(
+    {
+        "acp",
+        "agent",
+        "agents",
+        "changelog",
+        "conversations",
+        "help",
+        "install",
+        "mcp",
+        "mic-serve",
+        "models",
+        "plugin",
+        "plugins",
+        "remote-control",
+        "update",
+        "usage",
+    }
+)
+
+
+def _split_command_parts(command: str) -> list[str]:
+    value = str(command or "")
+    try:
+        return shlex.split(value)
+    except ValueError:
+        return value.split()
+
+
+def _command_is_antigravity_acp_process(command: str) -> bool:
+    value = str(command or "")
+    if _command_executable_basename(value) not in {"agy", "antigravity"}:
+        return False
+    parts = _split_command_parts(value)
+    return len(parts) >= 2 and parts[1] == "acp"
+
+
+def _command_is_antigravity_print_process(command: str) -> bool:
+    value = str(command or "")
+    if _command_executable_basename(value) not in {"agy", "antigravity"}:
+        return False
+    parts = _split_command_parts(value)
+    for token in parts[1:]:
+        if token in {"-p", "--print", "--prompt"}:
+            return True
+        if token.startswith(("--print=", "--prompt=")):
+            return True
+    return False
+
+
+def _command_is_antigravity_tui_process(command: str) -> bool:
+    value = str(command or "")
+    if not value or _command_executable_basename(value) not in {"agy", "antigravity"}:
+        return False
+    if _command_is_antigravity_acp_process(value) or _command_is_antigravity_print_process(value):
+        return False
+    parts = _split_command_parts(value)
+    if len(parts) >= 2 and parts[1] in _ANTIGRAVITY_NON_TUI_SUBCOMMANDS:
+        return False
+    return True
+
+
 def _command_is_external_tui_process(command: str) -> bool:
-    return _command_is_claude_tui_process(command) or _command_is_codex_tui_process(command)
+    return (
+        _command_is_claude_tui_process(command)
+        or _command_is_codex_tui_process(command)
+        or _command_is_antigravity_tui_process(command)
+    )
 
 
 @dataclass(frozen=True)

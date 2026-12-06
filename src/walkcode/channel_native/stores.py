@@ -1015,6 +1015,26 @@ class SessionRegistry:
             raise TakeoverError("blocked input is not pending")
 
         now = self._now()
+        prior_proc = None
+        for ref in (
+            session.transport_ref,
+            session.writer_owner.external_ref if session.writer_owner else None,
+        ):
+            if isinstance(ref, dict):
+                cand = (ref.get("terminate_ref") or {}).get("process_ref")
+                if isinstance(cand, dict) and cand.get("pid"):
+                    prior_proc = cand
+                    break
+        prior_external_ref = (
+            {
+                "superseded_tui": {
+                    "pid": int(prior_proc["pid"]),
+                    "lstart": str(prior_proc.get("lstart", "") or ""),
+                }
+            }
+            if prior_proc is not None
+            else {}
+        )
         new_generation = session.generation + 1
         session.transport_kind = transport_kind
         session.transport_ref = dict(transport_ref)
@@ -1025,6 +1045,7 @@ class SessionRegistry:
             kind="orchestrator",
             transport_kind=transport_kind,
             actor_id=(tx.approved_by or tx.requested_by).actor_id,
+            external_ref=prior_external_ref,
             acquired_at=now,
         )
         session.generation = new_generation
@@ -1037,6 +1058,12 @@ class SessionRegistry:
         tx.transport_ref = dict(transport_ref)
         tx.completed_at = now
         return tx
+
+    def has_completed_takeover(self, session_id: str) -> bool:
+        return any(
+            tx.session_id == session_id and tx.phase == TakeoverPhase.COMPLETED
+            for tx in self._takeovers.values()
+        )
 
     def _require_takeover_session(self, session_id: str, generation: int) -> Session:
         session = self._sessions.get(session_id)
@@ -1299,6 +1326,69 @@ class InteractionStore:
         self._interactions[interaction_id] = ctx
         return ctx
 
+    def register_tui_waiting_takeover(
+        self,
+        *,
+        session_id: str,
+        generation: int,
+        prompt_kind: str,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        tool_id: str = "",
+        questions: list[dict[str, Any]] | None = None,
+        high_risk: bool = False,
+        ttl: float = 1800.0,
+    ) -> InteractionContext:
+        interaction_id = f"int-{uuid.uuid4().hex}"
+        now = self._now()
+        is_ask = prompt_kind == "ask_user_question"
+        ctx = InteractionContext(
+            interaction_id=interaction_id,
+            session_id=session_id,
+            generation=generation,
+            created_at=now,
+            expires_at=now + max(60.0, float(ttl or 1800.0)),
+            tool_name=str(tool_name or ""),
+            tool_input=dict(tool_input or {}),
+            actions=(
+                ["takeover_only"]
+                if is_ask
+                else ["takeover_approve", "takeover_deny", "takeover_only"]
+            ),
+            transport_request_id=str(tool_id or interaction_id),
+            kind="tui_waiting_takeover",
+            questions=[dict(q) for q in (questions or [])] if is_ask else [],
+            high_risk=bool(high_risk),
+        )
+        self._interactions[interaction_id] = ctx
+        return ctx
+
+    def settle_tui_waiting(
+        self,
+        session_id: str,
+        *,
+        tool_id: str = "",
+    ) -> list[InteractionContext]:
+        """Settle open ``tui_waiting_takeover`` cards resolved in the terminal."""
+        settled: list[InteractionContext] = []
+        now = self._now()
+        for ctx in self._interactions.values():
+            if ctx.kind != "tui_waiting_takeover":
+                continue
+            if ctx.session_id != session_id or ctx.decision is not None:
+                continue
+            if tool_id and ctx.transport_request_id != tool_id:
+                continue
+            ctx.decision = {"action": "terminal"}
+            ctx.decided_at = now
+            if ctx.awaiting_other:
+                raw_key = ctx.awaiting_other.get("binding_key")
+                if isinstance(raw_key, (list, tuple)) and len(raw_key) == 5:
+                    self._awaiting_other_by_binding.pop(tuple(raw_key), None)  # type: ignore[arg-type]
+                ctx.awaiting_other = None
+            settled.append(ctx)
+        return settled
+
     def get(self, interaction_id: str) -> InteractionContext:
         return self._interactions[interaction_id]
 
@@ -1348,7 +1438,23 @@ class InteractionStore:
                 actor=actor,
                 binding_key=binding_key,
             )
+        if ctx.kind == "tui_waiting_takeover" and token_state.action not in {
+            "takeover_approve",
+            "takeover_deny",
+            "takeover_only",
+        }:
+            return self._decide_ask_user_question(
+                ctx,
+                token_state.action,
+                actor=actor,
+                binding_key=binding_key,
+            )
         decision = {"action": token_state.action}
+        if ctx.kind == "tui_waiting_takeover" and ctx.awaiting_other:
+            raw_key = ctx.awaiting_other.get("binding_key")
+            if isinstance(raw_key, (list, tuple)) and len(raw_key) == 5:
+                self._awaiting_other_by_binding.pop(tuple(raw_key), None)  # type: ignore[arg-type]
+            ctx.awaiting_other = None
         ctx.decision = decision
         ctx.decided_by = actor
         ctx.decided_at = self._now()
@@ -1624,7 +1730,11 @@ class InteractionStore:
         if token_state is None or token_state.expires_at <= self._now():
             return False
         ctx = self._interactions.get(token_state.interaction_id)
-        if ctx is None or ctx.kind != "ask_user_question" or ctx.decision is not None:
+        if (
+            ctx is None
+            or ctx.kind not in {"ask_user_question", "tui_waiting_takeover"}
+            or ctx.decision is not None
+        ):
             return False
         if ctx.generation != current_generation:
             return False
