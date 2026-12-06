@@ -833,12 +833,13 @@ class AntigravityAcpTransport:
         queue = self.client.queue_for(conv_id)
         text_buf: list[str] = []
         saw_usage_after_text = False
+        last_flushed_narration = ""
         tool_meta: dict[str, dict[str, Any]] = {}
         started_tools: set[str] = set()
         quiet_since = time.monotonic()
 
         def _flush_narration() -> AgentEvent | None:
-            nonlocal saw_usage_after_text
+            nonlocal saw_usage_after_text, last_flushed_narration
             saw_usage_after_text = False
             if not text_buf:
                 return None
@@ -846,6 +847,7 @@ class AntigravityAcpTransport:
             text_buf.clear()
             if not combined:
                 return None
+            last_flushed_narration = combined
             return AgentEvent(
                 AgentEventType.TURN_NARRATION,
                 {"text": combined, "conversation_id": conv_id},
@@ -1033,8 +1035,20 @@ class AntigravityAcpTransport:
                             },
                         )
                         return
-                    final_text = _clean_antigravity_text("".join(text_buf)).strip()
+                    raw_final = "".join(text_buf)
                     text_buf.clear()
+                    final_text = _clean_antigravity_text(raw_final).strip()
+                    if not final_text and _ANTIGRAVITY_GOAL_MARKER_RE.search(raw_final):
+                        # Final /goal iteration emitted only a control marker
+                        # (e.g. <!-- GOAL_COMPLETE -->): preserve the last full
+                        # narration as the reliable final bubble instead of
+                        # leaving only a 600-char progress card or EMPTY_TURN_NOTICE.
+                        if last_flushed_narration:
+                            final_text = last_flushed_narration
+                        elif "GOAL_CANCELLED" in raw_final:
+                            final_text = "已取消 /goal。"
+                        else:
+                            final_text = "✅ /goal 已完成。"
                     if final_text:
                         yield AgentEvent(
                             AgentEventType.TURN_DELTA,

@@ -312,7 +312,17 @@ class AntigravityConfigTests(unittest.TestCase):
         self.assertFalse(_is_agent_session_starter_command("/goal ship it", "claude"))
         self.assertFalse(_is_agent_session_starter_command("/goal ship it", "codex"))
         self.assertEqual(_agent_command_text("antigravity", "/GOAL@mybot fix tests"), "/goal fix tests")
+        self.assertEqual(_agent_command_text("antigravity", "  /GOAL@mybot fix tests"), "/goal fix tests")
         self.assertEqual(_agent_command_text("antigravity", "/grill_me@mybot\nline 2"), "/grill-me\nline 2")
+        # Filesystem paths starting with `/` must never be lowercased or truncated at `@`.
+        self.assertEqual(
+            _agent_command_text("antigravity", "/Users/alpha/node_modules/@scope/pkg/index.ts explain"),
+            "/Users/alpha/node_modules/@scope/pkg/index.ts explain",
+        )
+        self.assertEqual(
+            _agent_command_text("antigravity", "/tmp/screenshot@2x.png check"),
+            "/tmp/screenshot@2x.png check",
+        )
         self.assertEqual(_clean_antigravity_text("GOAL_OK\n<!-- GOAL_COMPLETE -->").strip(), "GOAL_OK")
         self.assertEqual(_clean_antigravity_text("Need task.\n\n<!-- GOAL_CANCELLED -->").strip(), "Need task.")
         self.assertEqual(_clean_antigravity_text("plain text"), "plain text")
@@ -819,6 +829,81 @@ class AntigravityTransportTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(events[0].payload["text"], "Step 1 done")
         self.assertEqual(events[1].payload["text"], "Step 2 done")
+
+    async def test_goal_marker_only_final_iteration_preserves_full_narration_as_final_delta(self) -> None:
+        client = _FakeAcpClient()
+        transport = AntigravityAcpTransport(client=client)
+        handle = await transport.launch(LaunchSpec(cwd="/tmp/repo", session_id="sess-goal-marker"))
+        long_summary = "Full summary: " + ("x" * 700)
+
+        def _handle_prompt(req_id, params, fut, fake_client):
+            sid = params["sessionId"]
+            q = fake_client.queue_for(sid)
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": long_summary},
+                        },
+                    },
+                }
+            )
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "usage_update", "used": 1000, "size": 1048576},
+                    },
+                }
+            )
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": "verifying done"},
+                        },
+                    },
+                }
+            )
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "<!-- GOAL_COMPLETE -->"},
+                        },
+                    },
+                }
+            )
+            fut.set_result(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"stopReason": "end_turn"},
+                }
+            )
+
+        client.prompt_handler = _handle_prompt
+        await transport.submit_turn(handle, TurnInput(text="/goal finish cleanly"), "idem-goal-marker")
+        events = [ev async for ev in await transport.events(handle)]
+        self.assertEqual(
+            [e.type for e in events],
+            [AgentEventType.TURN_NARRATION, AgentEventType.TURN_DELTA, AgentEventType.TURN_COMPLETED],
+        )
+        self.assertEqual(events[1].payload["text"], long_summary)
 
     async def test_runtime_allows_antigravity_goal_from_root_and_preserves_prefix_on_thread_seed(self) -> None:
         from walkcode.channel_native.fakes import FakeAgentTransport

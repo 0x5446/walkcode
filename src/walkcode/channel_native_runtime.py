@@ -9,6 +9,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -4469,6 +4470,9 @@ def _agent_command_aliases(agent: str) -> dict[str, str]:
     return {}
 
 
+_SLASH_COMMAND_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
 def _agent_command_text(agent: str, text: str) -> str:
     stripped = str(text or "")
     if not stripped.strip().startswith("/"):
@@ -4481,16 +4485,21 @@ def _agent_command_text(agent: str, text: str) -> str:
         idx += 1
     command = body[:idx]
     tail = body[idx:]
+    # Do not rewrite filesystem paths like `/Users/alpha/node_modules/@scope/pkg`.
+    if "/" in command[1:]:
+        return stripped
     name, suffix = command[1:].split("@", 1)[0], ""
     if "@" in command:
         suffix = "@" + command[1:].split("@", 1)[1]
+    if not _SLASH_COMMAND_NAME_RE.match(name):
+        return stripped
     mapped = _agent_command_aliases(agent).get(name.lower())
     if agent == "antigravity":
-        # Antigravity ACP expects lowercase slash command names with no @bot suffix.
+        # Antigravity ACP expects a lowercase slash command at position 0 with no @bot suffix.
         canonical = mapped or name.lower()
-        if canonical == name and not suffix:
+        if canonical == name and not suffix and not leading:
             return stripped
-        return f"{leading}/{canonical}{tail}"
+        return f"/{canonical}{tail}"
     if not mapped:
         return stripped
     return f"{leading}/{mapped}{suffix}{tail}"
