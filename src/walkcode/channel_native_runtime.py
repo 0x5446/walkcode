@@ -647,6 +647,10 @@ class ChannelNativeRuntime:
         # timers keyed by (session_id, tool_id). Cancelled immediately if the
         # user approves/answers in the terminal before the delay elapses.
         self._tui_waiting_timers: dict[tuple[str, str], asyncio.Task[None]] = {}
+        # Original PreToolUse capture timestamp per (session_id, tool_id), kept
+        # across debounce->posted so deferred PreInvocation(inv>0) replays compare
+        # capture-time vs capture-time instead of capture-time vs drain-time.
+        self._tui_waiting_tool_captured_at: dict[tuple[str, str], float] = {}
         gate_transport = self._claude_gate_transport()
         if gate_transport is not None:
             gate_transport.on_gate_decision = self._record_gate_decision
@@ -2087,6 +2091,7 @@ class ChannelNativeRuntime:
             except (TypeError, ValueError):
                 inv_num = 0
             if inv_num > 0:
+                await self._retire_antigravity_waiting_on_reinvocation(agent, payload)
                 return SubmitResult(True, "non_observation_hook")
             hook_type = "user-prompt-submit"
         elif hook_type == "post-tool" and str(payload.get("error", "") or "").strip():
@@ -2412,14 +2417,14 @@ class ChannelNativeRuntime:
             return None
         if effective_agent == "antigravity":
             options = self.config.agent_options.get("antigravity", {})
-            permission_mode = str(payload.get("permission_mode", "") or options.get("mode", "") or "")
+            permission_mode, allow_rules = _antigravity_tui_permission_context(options, payload)
             gate_tools = options.get("gate_tools")
             default_tools = list(claude_gate.ANTIGRAVITY_DEFAULT_GATE_TOOLS)
             kind = claude_gate.should_gate(
                 tool_name=tool_name,
                 tool_input=tool_input,
                 permission_mode=permission_mode,
-                allow_rules=[],
+                allow_rules=allow_rules,
                 gate_mode=str(options.get("gate_mode", "") or "auto"),
                 gate_tools=gate_tools if isinstance(gate_tools, list) else default_tools,
             )
@@ -3512,8 +3517,7 @@ class ChannelNativeRuntime:
         gate_mode = str(options.get("gate_mode", "") or "auto").strip().lower()
         gate_tools = options.get("gate_tools")
         if effective == "antigravity":
-            permission_mode = str(payload.get("permission_mode", "") or options.get("mode", "") or "")
-            allow_rules: list[str] = []
+            permission_mode, allow_rules = _antigravity_tui_permission_context(options, payload)
             default_tools = list(claude_gate.ANTIGRAVITY_DEFAULT_GATE_TOOLS)
             high_risk = _antigravity_tool_is_high_risk(tool_name)
         else:
@@ -3532,6 +3536,15 @@ class ChannelNativeRuntime:
         )
         return kind, tool_name, tool_input, high_risk
 
+    def _clear_tui_waiting_captured_at(self, session_id: str = "", tool_id: str = "") -> None:
+        for key in list(self._tui_waiting_tool_captured_at):
+            sid, tid = key
+            if session_id and sid != session_id:
+                continue
+            if tool_id and tid != tool_id:
+                continue
+            self._tui_waiting_tool_captured_at.pop(key, None)
+
     def _cancel_tui_waiting_timers(self, session_id: str = "", tool_id: str = "") -> None:
         for key in list(self._tui_waiting_timers):
             sid, tid = key
@@ -3540,8 +3553,76 @@ class ChannelNativeRuntime:
             if tool_id and tid != tool_id:
                 continue
             task = self._tui_waiting_timers.pop(key, None)
+            self._tui_waiting_tool_captured_at.pop(key, None)
             if task is not None and not task.done():
                 task.cancel()
+
+    async def _retire_antigravity_waiting_on_reinvocation(
+        self,
+        agent: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Retire any leftover TUI-waiting timers/cards when Antigravity advances to the next model step."""
+        agent_name = _normalize_tui_agent(agent or str(payload.get("agent", "") or "")) or self.config.agent
+        transport_kind = _agent_to_transport_kind(agent_name)
+        if transport_kind != "antigravity_acp":
+            return
+        if self.state_store.last_save_failed:
+            self.save_state()
+        has_any_timer = bool(self._tui_waiting_timers)
+        has_any_open_wait = any(
+            ctx.kind == "tui_waiting_takeover" and ctx.decision is None
+            for ctx in self.orchestrator.interactions._interactions.values()
+        )
+        if not has_any_timer and not has_any_open_wait:
+            return
+        if _tui_hook_is_walkcode_headless_transport(transport_kind, payload):
+            return
+        resume_ref = _tui_resume_ref(transport_kind, payload)
+        if not resume_ref:
+            return
+        session_id = self.state.sessions.find_by_resume_ref(
+            transport_kind=transport_kind,
+            resume_ref=resume_ref,
+        )
+        if not session_id:
+            return
+        try:
+            session = self.state.sessions.get(session_id)
+        except KeyError:
+            return
+        if session.status == "stopped" or not session.writer_owner or session.writer_owner.kind != "external_tui":
+            return
+        captured_at = _payload_captured_at(payload) or 0.0
+        for sid, tid in list(self._tui_waiting_timers):
+            if sid != session_id:
+                continue
+            origin_at = self._tui_waiting_tool_captured_at.get((sid, tid), 0.0)
+            if captured_at and origin_at and captured_at < origin_at:
+                continue
+            self._cancel_tui_waiting_timers(session_id, tid)
+        eligible_tool_ids = [
+            ctx.transport_request_id
+            for ctx in self.orchestrator.interactions._interactions.values()
+            if (
+                ctx.kind == "tui_waiting_takeover"
+                and ctx.session_id == session_id
+                and ctx.decision is None
+                and (
+                    not captured_at
+                    or captured_at
+                    >= self._tui_waiting_tool_captured_at.get(
+                        (session_id, ctx.transport_request_id), ctx.created_at
+                    )
+                )
+            )
+        ]
+        retired = 0
+        for tool_id in eligible_tool_ids:
+            retired += await self.orchestrator.retire_tui_waiting_cards(session_id, tool_id=tool_id)
+            self._clear_tui_waiting_captured_at(session_id, tool_id)
+        if retired:
+            self.save_state()
 
     async def _schedule_tui_waiting_notify(
         self,
@@ -3553,9 +3634,15 @@ class ChannelNativeRuntime:
         tool_input: dict[str, Any],
         high_risk: bool,
         immediate: bool = False,
+        captured_at: float = 0.0,
     ) -> None:
         key = (session.session_id, tool_id)
         self._cancel_tui_waiting_timers(session.session_id, tool_id)
+        origin_at = captured_at if captured_at > 0 else time.time()
+        self._tui_waiting_tool_captured_at.pop(key, None)
+        self._tui_waiting_tool_captured_at[key] = origin_at
+        while len(self._tui_waiting_tool_captured_at) > 512:
+            self._tui_waiting_tool_captured_at.pop(next(iter(self._tui_waiting_tool_captured_at)))
         delay = 0.0 if immediate else max(0.0, float(self.config.tui_prompt_notify_delay))
         if delay <= 0.0:
             posted = await self.orchestrator.post_tui_waiting_takeover_prompt(
@@ -3568,11 +3655,14 @@ class ChannelNativeRuntime:
             )
             if posted:
                 self.save_state()
+            else:
+                self._tui_waiting_tool_captured_at.pop(key, None)
             return
         expected_generation = session.generation
         session_id = session.session_id
 
         async def _fire() -> None:
+            posted: str | None = None
             try:
                 await asyncio.sleep(delay)
                 async with self._ingress_lock:
@@ -3582,6 +3672,7 @@ class ChannelNativeRuntime:
                     try:
                         cur = self.state.sessions.get(session_id)
                     except KeyError:
+                        self._tui_waiting_tool_captured_at.pop(key, None)
                         return
                     if (
                         cur.status == "stopped"
@@ -3589,6 +3680,7 @@ class ChannelNativeRuntime:
                         or not cur.writer_owner
                         or cur.writer_owner.kind != "external_tui"
                     ):
+                        self._tui_waiting_tool_captured_at.pop(key, None)
                         return
                     posted = await self.orchestrator.post_tui_waiting_takeover_prompt(
                         session_id,
@@ -3600,9 +3692,13 @@ class ChannelNativeRuntime:
                     )
                     if posted:
                         self.save_state()
+                    else:
+                        self._tui_waiting_tool_captured_at.pop(key, None)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
+                if not posted:
+                    self._tui_waiting_tool_captured_at.pop(key, None)
                 _log_degrade(
                     "tui_wait_notify_failed",
                     session_id=session_id,
@@ -3618,12 +3714,15 @@ class ChannelNativeRuntime:
         self, session, *, hook_type: str, payload: dict[str, Any], agent: str = ""
     ) -> None:
         cancel_timers = getattr(self, "_cancel_tui_waiting_timers", None)
+        clear_captured = getattr(self, "_clear_tui_waiting_captured_at", None)
         retire_wait = getattr(self.orchestrator, "retire_tui_waiting_cards", None)
         if hook_type in {"user-prompt-submit", "stop"}:
             if callable(cancel_timers):
                 cancel_timers(session.session_id)
             if callable(retire_wait):
                 await retire_wait(session.session_id)
+            if callable(clear_captured):
+                clear_captured(session.session_id)
         if hook_type in {"user-prompt-submit", "stop"} and session.lifecycle_state in {
             "WAITING_PERMISSION",
             "WAITING_USER",
@@ -3641,6 +3740,8 @@ class ChannelNativeRuntime:
                     cancel_timers(session.session_id, tool_id)
                 if callable(retire_wait):
                     await retire_wait(session.session_id, tool_id=tool_id)
+                if callable(clear_captured):
+                    clear_captured(session.session_id, tool_id)
             session.last_event_seq += 1
             self.orchestrator._record_session_progress(session, tool_event)
             # A TUI approval prompt must be loud: flip the health card to
@@ -3682,6 +3783,7 @@ class ChannelNativeRuntime:
                         tool_name=t_name,
                         tool_input=t_input,
                         high_risk=high_risk,
+                        captured_at=_payload_captured_at(payload) or 0.0,
                     )
             elif hook_type == "permission-request":
                 if tui_first:
@@ -3707,6 +3809,7 @@ class ChannelNativeRuntime:
                         tool_input=t_input,
                         high_risk=high_risk,
                         immediate=True,
+                        captured_at=_payload_captured_at(payload) or 0.0,
                     )
                 else:
                     await self.orchestrator._send_session_view(
@@ -4680,16 +4783,45 @@ def _local_model_inventory(config: ChannelNativeConfig, transport_kind: str) -> 
     return {"source": "", "models": [], "notes": [f"No local model inventory for {transport_kind}."]}
 
 
-def _antigravity_local_model_inventory(config: ChannelNativeConfig) -> dict[str, Any]:
-    options = config.agent_options.get("antigravity", {})
-    configured = str(options.get("model", "") or "").strip()
+def _antigravity_settings_path(options: dict[str, Any]) -> Path:
     gemini_dir = Path(str(options.get("gemini_dir", "") or "~/.gemini")).expanduser()
     app_data_dir = str(options.get("app_data_dir", "") or "antigravity-cli").strip()
-    settings_path = (
+    return (
         Path(app_data_dir).expanduser() / "settings.json"
         if "/" in app_data_dir or app_data_dir.startswith("~")
         else gemini_dir / app_data_dir / "settings.json"
     )
+
+
+def _antigravity_tui_permission_context(
+    options: dict[str, Any],
+    payload: dict[str, Any],
+) -> tuple[str, list[str]]:
+    """Resolve effective permission mode and allow rules for an Antigravity TUI hook.
+
+    Precedence: hook payload mode > Antigravity settings.json ``toolPermission``.
+    Headless ``WALKCODE_ANTIGRAVITY_MODE`` is intentionally NOT used for external
+    TUI hooks (matching Claude's TUI hook behavior), so setting headless mode to
+    ``auto`` never suppresses prompts for a manual-approval TUI.
+    """
+    settings_mode, allow_rules = claude_gate.antigravity_settings_permissions(
+        _antigravity_settings_path(options)
+    )
+    raw_mode = str(
+        payload.get("permission_mode")
+        or payload.get("permissionMode")
+        or settings_mode
+        or ""
+    ).strip()
+    if raw_mode.lower() == "auto":
+        raw_mode = "always-proceed"
+    return raw_mode, allow_rules
+
+
+def _antigravity_local_model_inventory(config: ChannelNativeConfig) -> dict[str, Any]:
+    options = config.agent_options.get("antigravity", {})
+    configured = str(options.get("model", "") or "").strip()
+    settings_path = _antigravity_settings_path(options)
     current = configured
     models: list[dict[str, str]] = []
     notes: list[str] = []
