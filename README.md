@@ -1,203 +1,301 @@
+<div align="center">
+
 # WalkCode
 
-WalkCode V3 是 channel-native 的 Coding Agent runtime。它把 IM 当成一等交互界面，而不是把旧版 Feishu/tmux/hook runtime 包一层继续使用。
+**Walk away from your desk without leaving your coding agents behind.**
 
-## V3 模型
+A channel-native Feishu / Lark runtime for **Claude Code**, **OpenAI Codex**, and **Antigravity CLI (`agy`)** — observe live terminal sessions, handle approvals and questions via interactive cards, and hand off control seamlessly between terminal and IM.
 
-一个本地运行实例只绑定一条清晰身份线：
+[![Release](https://img.shields.io/github/v/release/0x5446/walkcode?style=flat-square)](https://github.com/0x5446/walkcode/releases/latest)
+[![Python](https://img.shields.io/badge/python-3.13%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
+[![Platform](https://img.shields.io/badge/platform-macOS-000000?style=flat-square&logo=apple&logoColor=white)](docs/lark-profile-deploy.md)
+[![License](https://img.shields.io/github/license/0x5446/walkcode?style=flat-square)](LICENSE)
+
+**English** | [简体中文](README_ZH.md)
+
+</div>
+
+---
+
+## Why WalkCode
+
+Most remote coding-agent wrappers scrape a terminal buffer over `tmux` and inject synthetic keystrokes. They break on interactive prompts, fight with your local terminal, and lose state on restarts.
+
+WalkCode takes a **channel-native** approach:
+
+- **Zero tmux hacks, zero keystroke injection** — Talks directly to each agent's official headless protocol (`claude-agent-sdk`, `codex app-server` JSON-RPC, `agy acp --stdio`) and public hook interfaces.
+- **Single-Master UI Ping-Pong** — Start a session in your terminal and watch it live in a Feishu/Lark thread. Step away? Tap **Takeover** to continue from your phone. Back at your desk? Resume in the terminal and WalkCode yields control cleanly. One thread, full lineage.
+- **No public webhook or ngrok** — Connects outbound over Feishu/Lark WebSocket (`open.feishu.cn` and `open.larksuite.com`) directly from your Mac.
+- **Production-grade durability & isolation** — Persist-before-ack durable inbox, retryable outbox, fail-safe hook abstention when the daemon is offline, strict `1 Runtime = 1 Profile = 1 Bot = 1 Agent` credential isolation, and 1,200+ automated tests.
+
+---
+
+## Supported Agents
+
+| Capability | Claude Code | OpenAI Codex | Antigravity CLI (`agy`) |
+| --- | --- | --- | --- |
+| **Headless Transport** | `claude-agent-sdk` | Managed `codex app-server` (JSON-RPC) | `agy acp --stdio` (JSON-RPC) |
+| **Live TUI Observation** | Hooks + transcript narration | Hooks + rollout mirroring | Hooks + transcript narration |
+| **Takeover & Terminal Reclaim** | `claude --resume <id>` | `codex resume <id>` | `agy --resume <id>` |
+| **TUI Approval Modes** | `tui_first` / blocking `--gate` / `ask_only` | Native + mirror | `tui_first` / blocking `--gate` / `ask_only` |
+| **Settings-Aware Filtering** | Reads `settings.json` allow rules | Reads `config.toml` & sandbox | Reads `settings.json` (`toolPermission`, `permissions.allow`) |
+| **Interactive Cards** | Status, tool progress, permissions, `AskUserQuestion` | Status, tool progress, approvals | Status, tool progress, permissions, `ask_question` |
+| **Native Slash Commands** | `/compact`, `/review`, `/effort`, `/mcp`, `/usage`, … | `/compact`, `/review`, `/init`, `/effort`, `/mcp`, `/clear` | `/goal`, `/plan`, `/boost`, `/grill-me`, `/teamwork`, `/browser`, `/schedule`, … |
+
+---
+
+## How It Works
+
+### 1. Single-Master UI Ping-Pong
+
+At any moment, exactly one surface owns writes while the other observes read-only — eliminating split-brain edits and racing prompts.
+
+```mermaid
+flowchart LR
+    TUI["Terminal TUI<br/>(Master)"] -- "Hooks & Transcript<br/>(Read-only mirror)" --> IM["Feishu / Lark Topic<br/>(Health Card + Live Feed)"]
+    IM -- "Tap Takeover<br/>(Stop TUI → Resume Headless)" --> HEADLESS["Headless Agent<br/>(IM Exclusive)"]
+    HEADLESS -- "Streaming Cards &<br/>Interactive Approvals" --> IM
+    HEADLESS -- "claude/codex/agy --resume<br/>(Release Headless)" --> TUI
+```
+
+- **Thread-per-session**: Every session anchors to a bot-sent **Health / Status Card** as the topic root (auto-titled from the task so your chat list stays readable).
+- **Clean handoff continuation**: If a takeover happens while the TUI had an unanswered question, WalkCode marks the old card expired and automatically re-asks it on IM (`WALKCODE_HANDOFF_CONTINUE=auto`).
+- **Lineage tracking**: Every takeover or terminal resume forks cleanly while staying inside the same Feishu/Lark thread.
+
+### 2. Channel-Native Architecture
+
+```mermaid
+flowchart LR
+    WS["Feishu / Lark<br/>WebSocket"] --> IN["Durable Inbox<br/>(Persist-before-ack)"]
+    IN --> ORCH["Orchestrator<br/>(Auth, Fencing, HITL, Lineage)"]
+    ORCH --> TR["Agent Transport<br/>(Claude / Codex / Antigravity)"]
+    TR --> OUT["Durable Outbox<br/>(Retry & Card Patching)"]
+    OUT --> CARDS["Interactive Cards<br/>& Replies"]
+```
+
+Every local instance follows one strict identity line:
 
 ```text
-1 runtime = 1 Profile = 1 Channel = 1 bot/app identity = 1 Coding Agent
+1 Runtime = 1 Profile (work | personal) = 1 Channel (lark) = 1 Bot Identity = 1 Coding Agent
 ```
 
-- Profile 使用 `WALKCODE_PROFILE=work|personal` 命名实例，派生默认 state 路径和 launchd label；每个 profile 通过 `WALKCODE_CLAUDE_CONFIG_DIR` / `WALKCODE_CODEX_HOME` 完全隔离 agent 的凭证与配置（codex 每个 profile 一个独立 app-server daemon）。
-- Channel 固定为 `WALKCODE_CHANNEL=lark`（飞书/Lark 是唯一渠道；Telegram 已于 ADR 0069 删除，设成 `telegram` 会直接报配置错误）。
-- Coding Agent 使用 `WALKCODE_AGENT=claude|codex|antigravity`（`agy` 为 `antigravity` 别名）显式绑定。
-- 显式设置 `WALKCODE_ENV_FILE` 时，该 env 文件里的身份优先；hook 命令必须显式携带 `WALKCODE_ENV_FILE`（无隐式默认）。
-- Claude Code、Codex 和 Antigravity 必须使用各自的 bot、env、state、runtime。
-- 同一个 bot 里不支持 `/claude`、`/codex`、`/antigravity`、`/agy` 切 agent；这些命令会被拒绝。
-- **Lark/飞书是唯一渠道**：同一个 adapter 通过 `LARK_OPENAPI_DOMAIN` 同时支持公司飞书（open.feishu.cn）和 Lark（open.larksuite.com）；会话按话题 reply-chain 放置，卡片体系移植自 V2 已验证的飞书 UI（权限三按钮卡、AskUserQuestion 三模式、健康卡）。
+Each profile isolates its own credentials, config (`WALKCODE_CLAUDE_CONFIG_DIR`, `WALKCODE_CODEX_HOME`, `WALKCODE_ANTIGRAVITY_GEMINI_DIR`), state file, and `launchd` service. See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design and [docs/adr/](docs/adr/) for architecture decision records.
 
-标准本地部署是 {work, personal} × {claude, codex} 的实例矩阵（可为不同模型路由
-加更多 profile），见 [docs/lark-profile-deploy.md](docs/lark-profile-deploy.md)。
+---
 
-## 默认交互模型：单 master UI 乒乓（ADR 0050/0051）
+## Human-in-the-Loop Approvals for Terminal Sessions
 
-同一时刻只有一端 UI 是会话的 master，另一端只读观察：
+WalkCode supports two ergonomics for TUI permission prompts and questions (configured via `WALKCODE_CLAUDE_GATE_MODE` / `WALKCODE_ANTIGRAVITY_GATE_MODE`):
 
-- **TUI master**：终端裸启动的会话由 hook 只读观察，飞书话题实时渲染
-  内容与状态卡，但不可直写；话题根就是那张状态卡，标题会在回合结束时
-  刷新成会话在做的事（首个提问优先，抓不到才用助手最后一句），折叠列表里
-  看到的就不再是一串 session id；
-- **takeover → 飞书独占**：飞书想写先点接管卡——walkcode 终止 TUI 进程、
-  headless resume、提交被阻塞的消息；接管前悬空的提问/权限卡会收到过期
-  通知，且悬空的提问默认自动以新卡重现（`WALKCODE_HANDOFF_CONTINUE=auto`，
-  注入对话题不可见，设 `off` 关闭）；
-- **终端夺回**：`claude --resume <最新 id>`（状态卡上有）即认领回 TUI
-  master——原 headless worker 立即释放（悬空权限按拒绝解除）、飞书回到
-  只读并收到过期通知；
-- 飞书新建会话 headless 出生（飞书独占），终端 resume 即转 TUI master。
+| Mode | Behavior | Best For |
+| --- | --- | --- |
+| **`tui_first`** *(recommended)* | Hook returns in `0ms` so the terminal prompts natively with zero latency. If a tool waits past `WALKCODE_TUI_PROMPT_NOTIFY_DELAY` (default `2.5s`) and isn't already auto-allowed in `settings.json`, Feishu posts a **Waiting + One-Tap Takeover** card. Handled in terminal? The card flips to `✅ Handled in terminal`. | Developers actively working at their Mac who occasionally walk away |
+| **`auto`** *(blocking `--gate`)* | `PreToolUse` hook blocks and sends **Allow / Always Allow / Deny** (or interactive question forms) directly to Feishu/Lark first. On timeout (default `1800s`) or if WalkCode is offline (stale heartbeat), the hook **abstains** and falls back to the native terminal prompt. | Mobile-first approval workflows without taking over the TUI process |
+| **`ask_only`** | Only routes `AskUserQuestion` / `ask_question` prompts; leaves tool permissions to the terminal. | Users running in `auto` / `always-proceed` permission mode |
 
-每次 takeover / 终端 resume 都是 fork 语义（新 session id，walkcode 按
-血缘跟踪、话题不变）。
+<details>
+<summary><strong>Hook configuration snippets (Claude Code & Antigravity CLI)</strong></summary>
 
-## 终端会话的权限审批与提问：飞书卡片作答
-
-终端里跑的 Claude TUI 会话，触发权限确认的工具（Bash / Edit / Write 等，减去你
-allow 规则已覆盖的）和 AskUserQuestion 提问，会在飞书话题里收到交互卡片。
-PreToolUse hook 以阻塞方式等你在飞书点卡，点完答案直接回到终端会话；飞书上
-超时没答（默认 1800s），hook 弃权，终端弹出原生对话框照常作答，卡片随之翻面
-「已转到终端」。walkcode 自己的 headless 会话不经过这个 gate（SDK 进程内闭环）。
-
-启用：把 claude profile `settings.json` 的 PreToolUse hook 换成 `--gate` 变体
-（必须放大 hook 超时，否则 60s 默认值会先杀掉等待中的 hook）：
+**Claude Code** (`<CLAUDE_CONFIG_DIR>/settings.json`):
 
 ```json
-"PreToolUse": [{"matcher": "", "hooks": [{
-  "type": "command",
-  "command": "WALKCODE_ENV_FILE=$HOME/.walkcode/work-claude.env walkcode native hook PreToolUse --agent claude --gate",
-  "timeout": 1830
-}]}]
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "WALKCODE_ENV_FILE=$HOME/.walkcode/work-claude.env walkcode native hook PreToolUse --agent claude --gate",
+            "timeout": 1830
+          }
+        ]
+      }
+    ]
+  }
+}
 ```
 
-可调项：`WALKCODE_CLAUDE_GATE_MODE=auto|off|ask_only`、
-`WALKCODE_CLAUDE_GATE_TIMEOUT`（默认 1800s，超时后弃权回落终端原生弹窗）、
-`WALKCODE_CLAUDE_GATE_TOOLS`（替换默认权限拦截工具集）。
-安全兜底：walkcode 服务没在运行时 hook 自动弃权，终端原生权限提示照常工作。
+**Antigravity CLI** (`~/.gemini/config/hooks.json`):
 
-早期的 Claude daemon 双端直写模式（`claude --bg` + attach 按键注入）已在
-[ADR 0068](docs/adr/0068-retire-claude-daemon-mode.md) 退役；旧 env 里的
-`WALKCODE_CLAUDE_DAEMON_MODE` / `SPAWN_MODE` / `LIST_ADOPT` / `GATE_STYLE`
-会被忽略，可以删掉。
+```json
+{
+  "walkcode": {
+    "PreToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "WALKCODE_ENV_FILE=$HOME/.walkcode/personal-antigravity.env walkcode native hook PreToolUse --agent antigravity --gate",
+            "timeout": 1830
+          }
+        ]
+      }
+    ]
+  }
+}
+```
 
-## 安装
+> In blocking mode (`auto`), keep the hook `timeout` slightly larger than `WALKCODE_*_GATE_TIMEOUT` (e.g. `1830` vs `1800`) so the CLI doesn't kill the hook early. Full hook wiring for `SessionStart`, `PostToolUse`, `PreInvocation`, and `Stop` is in [docs/lark-profile-deploy.md](docs/lark-profile-deploy.md).
+
+</details>
+
+---
+
+## Quick Start
+
+### 1. Install
+
+Requires **macOS** and **Python 3.13+** (the installer installs `uv` if needed):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/0x5446/walkcode/main/install.sh | bash
 ```
 
-安装脚本只做 V3 路径：
+### 2. Configure an Instance
 
-- 安装 `uv` 和 `walkcode` CLI；
-- 把 `claude-agent-sdk`、`lark-oapi` 安装进 `walkcode` 的 uv tool 环境；
-- 阻断旧版 LaunchAgent、hook、legacy shell wrapper、`FEISHU_*` env 残留；
-- 不安装 tmux wrapper；
-- 不写旧版 `walkcode hook`；
-- 不启动旧版 `walkcode serve/start`。
-
-## 最小配置
-
-`~/.walkcode/work-claude.env`（公司飞书租户）：
+Create an env file per `(profile, agent)` pair — for example `~/.walkcode/work-claude.env`:
 
 ```bash
 WALKCODE_PROFILE=work
 WALKCODE_CHANNEL=lark
-WALKCODE_AGENT=claude
+WALKCODE_AGENT=claude                  # claude | codex | antigravity (alias: agy)
+
+LARK_APP_ID=cli_xxx
+LARK_APP_SECRET=xxx
+LARK_OPENAPI_DOMAIN=https://open.feishu.cn   # or https://open.larksuite.com
+LARK_ALLOWED_CHAT_IDS=oc_xxx
+LARK_ALLOWED_OPEN_IDS=ou_xxx
+
+WALKCODE_CWD=/Users/you/.walkcode/workspace
+WALKCODE_WORKSPACE_ROOTS=/Users/you/workspace
+WALKCODE_CLAUDE_CONFIG_DIR=/Users/you/.claude-profiles/work
+WALKCODE_CLAUDE_GATE_MODE=tui_first
+```
+
+<details>
+<summary><strong>Examples for Codex & Antigravity CLI</strong></summary>
+
+**Codex (`~/.walkcode/work-codex.env`)**:
+
+```bash
+WALKCODE_PROFILE=work
+WALKCODE_CHANNEL=lark
+WALKCODE_AGENT=codex
 LARK_APP_ID=cli_xxx
 LARK_APP_SECRET=xxx
 LARK_OPENAPI_DOMAIN=https://open.feishu.cn
 LARK_ALLOWED_CHAT_IDS=oc_xxx
-WALKCODE_CLAUDE_CONFIG_DIR=/Users/you/.claude-profiles/work
+LARK_ALLOWED_OPEN_IDS=ou_xxx
+WALKCODE_CODEX_HOME=/Users/you/.codex-profiles/work
 WALKCODE_CWD=/Users/you/.walkcode/workspace
-WALKCODE_WORKSPACE_ROOTS=/Users/you/Documents/workspace
+WALKCODE_WORKSPACE_ROOTS=/Users/you/workspace
 ```
 
-personal 实例用 Lark 租户的 bot 与 `LARK_OPENAPI_DOMAIN=https://open.larksuite.com`；
-codex 实例把 `WALKCODE_AGENT=codex` 并配 `WALKCODE_CODEX_HOME`。完整 4 实例矩阵和
-launchd 模板见 [docs/lark-profile-deploy.md](docs/lark-profile-deploy.md)，全部
-变量见 [.env.example](.env.example)。
-
-### 可选：调试代理（claude-tap）
-
-想看各 profile 实际发给 Claude Code 上游的 system prompt / 工具调用 / token
-用量，可以给每个 claude profile 挂一个本地
-[claude-tap](https://github.com/liaohch3/claude-tap) 反向代理（launchd 常驻、
-开机自启、崩溃自动拉起），所有 trace 汇总在 http://127.0.0.1:19527 一个看板里：
+**Antigravity CLI (`~/.walkcode/personal-antigravity.env`)**:
 
 ```bash
-uv tool install claude-tap
-./scripts/claude-tap-setup.sh init      # 生成 ~/.walkcode/claude-tap/taps.conf 模板
-vi ~/.walkcode/claude-tap/taps.conf     # 按注释给每个 profile 填端口/上游
-./scripts/claude-tap-setup.sh apply     # 起 tap、写 profile env、重启实例（幂等）
-./scripts/claude-tap-setup.sh remove    # 一键全部关掉、恢复直连
+WALKCODE_PROFILE=personal
+WALKCODE_CHANNEL=lark
+WALKCODE_AGENT=antigravity
+LARK_APP_ID=cli_xxx
+LARK_APP_SECRET=xxx
+LARK_OPENAPI_DOMAIN=https://open.feishu.cn
+LARK_ALLOWED_CHAT_IDS=oc_xxx
+LARK_ALLOWED_OPEN_IDS=ou_xxx
+WALKCODE_ANTIGRAVITY_CLI_PATH=/Users/you/.local/bin/agy
+WALKCODE_ANTIGRAVITY_GATE_MODE=tui_first
+WALKCODE_CWD=/Users/you/.walkcode/workspace
+WALKCODE_WORKSPACE_ROOTS=/Users/you/workspace
 ```
 
-WalkCode 侧的开关是每个 profile env 里的一行
-`WALKCODE_CLAUDE_ANTHROPIC_BASE_URL=http://127.0.0.1:<port>`（由 setup 脚本自动
-管理）。实现上 WalkCode 会把该 profile `settings.json` 的 `env` 与代理地址合并，
-经 0600 文件以 `--settings` 传给 Claude Agent SDK——不会安装、拉起或看护任何代理
-进程，也不会把密钥暴露到命令行参数。为什么必须这么做（纯 env 覆盖不生效、
-`--settings` 的 env 会整体替换 profile env）踩坑记录见
-[ADR 0047](docs/adr/0047-claude-tap-debug-proxy-passthrough.md)；部署细节、三种
-上游形态（OAuth / Vertex 网关 / 真 Google Vertex）的填法与排障见
-[docs/claude-tap-deploy.md](docs/claude-tap-deploy.md)。
+See [.env.example](.env.example) for all options and [docs/lark-profile-deploy.md](docs/lark-profile-deploy.md) for running a full multi-profile `launchd` matrix.
 
-注意：`WALKCODE_CLAUDE_SETTINGS` 与该开关不能同时配置在同一个 profile（启动时
-报错）；配置生效后该 profile 的新 headless 会话硬依赖本地 tap，长期不用建议
-`remove` 解除依赖。终端里自己开的 TUI 会话默认不走代理，想一并进 dashboard
-见部署文档的「可选：终端 TUI 会话接入」一节（启动时软依赖，tap 没起则直连）。
+</details>
 
-## 本地运行
-
-先检查配置、凭证和 agent 能力：
+### 3. Verify & Run
 
 ```bash
+# Validate config, credentials, and agent binary
 WALKCODE_ENV_FILE=~/.walkcode/work-claude.env walkcode native doctor
 WALKCODE_ENV_FILE=~/.walkcode/work-claude.env walkcode native debug lark
-```
 
-在仓库 checkout 里跑模块级 gate：
-
-```bash
-uv run --with claude-agent-sdk python scripts/channel_native_debug.py --env-file ~/.walkcode/work-claude.env config
-uv run --with claude-agent-sdk python scripts/channel_native_debug.py --env-file ~/.walkcode/work-claude.env runtime
-uv run --with claude-agent-sdk python scripts/channel_native_debug.py --env-file ~/.walkcode/work-claude.env state
-uv run --with claude-agent-sdk python scripts/channel_native_debug.py --env-file ~/.walkcode/work-claude.env outbox
-uv run --with claude-agent-sdk python scripts/channel_native_debug.py --env-file ~/.walkcode/work-claude.env agent
-uv run --with claude-agent-sdk --with lark-oapi python scripts/channel_native_debug.py --env-file ~/.walkcode/work-claude.env lark
-```
-
-启动常驻服务（长期运行建议 launchd）：
-
-```bash
+# Start the runtime (use launchd for always-on background service)
 WALKCODE_ENV_FILE=~/.walkcode/work-claude.env walkcode native serve
 ```
 
-会话内可用命令：`/status`、`/sessions`、`/model`、`/diff`、`/takeover`、`/reload`（别名
-`/restart`）、`/repo <目录> <任务>`（在 `WALKCODE_WORKSPACE_ROOTS` 白名单内选择
-仓库启动新会话）。
-
-`/reload` 重启这个会话的 agent 后端，**会话和上下文都留着**：下一条消息按
-ADR 0054 复活同一个会话，用当前配置重新连上。给 agent 新加了 MCP 又不想丢掉
-聊了半天的会话，就用它。codex 尤其需要——app-server 在**进程启动那一刻**快照
-`mcp_servers`，`thread/resume` 只用这份快照，只有 `thread/start` 会重读
-config.toml，所以不换进程，已有会话永远看不到新 MCP。终端观测会话会被拒绝
-（那进程在你的终端里，归 takeover 管）。
-
-`/status` 的 **Session** 是 agent 自己的 session id——codex 的 `threadId`、
-claude 的 session uuid、antigravity 的 `conversation_id`，可以直接喂给 `codex resume` / `claude --resume` / `agy --resume`；
-**WalkCode** 那一行才是 state 文件和日志用的账本 key。注意 profile 实例的
-rollout 存在 `WALKCODE_CODEX_HOME` 下，`codex resume` 要带上同一个
-`CODEX_HOME` 才找得到。
-
-## 从旧版迁移
-
-V3 不继承旧版 Feishu/tmux/hook runtime。切换前清理：
-
-- 卸载或停掉运行 `walkcode serve` / `walkcode start` 的 `~/Library/LaunchAgents/com.walkcode*.plist`。
-- 把各 profile 的 `{CLAUDE_CONFIG_DIR}/settings.json`、`{CODEX_HOME}/hooks.json` 里的 hook 改成 `WALKCODE_ENV_FILE=... walkcode native hook ...`，仅在需要 TUI 只读观测和 takeover 时配置。
-- `~/.agent-control-plane/agent-wrappers.sh` 只能保留 V3 纯转发 helper；包含 tmux、旧 `walkcode hook/serve/start/status/test-inject`、旧 WalkCode env 或 `FEISHU_*` 的 wrapper 必须清掉。
-- 把旧 `~/.walkcode/*.env` 里的 `FEISHU_*` 手工改名为对应的 `LARK_*`（`FEISHU_APP_ID` → `LARK_APP_ID` 等）；V3 不读 `FEISHU_*`。
-- 给每个 profile × agent 分配独立 bot、env、state 和 runtime。
-
-更多部署与验收细节见 [docs/lark-profile-deploy.md](docs/lark-profile-deploy.md)
-与 [docs/channel-native-local-deploy.md](docs/channel-native-local-deploy.md)（运行时参考：命令、`/reload`、TUI hook、调试门禁）。
-当前关键进展和 TODO 导出见
-[docs/reports/2026-07-02-channel-native-v3-progress-todo.md](docs/reports/2026-07-02-channel-native-v3-progress-todo.md)。
-
-## 开发验证
+Upgrade or uninstall anytime:
 
 ```bash
-uv run --with pytest python -m pytest tests/test_channel_native_*.py
-uv run python -m compileall -q src/walkcode/channel_native src/walkcode/channel_native_runtime.py src/walkcode/__main__.py
+./upgrade.sh      # Install latest GitHub Release, restart V3 LaunchAgents, run doctor
+./uninstall.sh    # Remove LaunchAgents, CLI tool, and WalkCode hook entries (keeps ~/.walkcode data)
 ```
+
+---
+
+## Slash Commands in Feishu / Lark
+
+| Command | Description |
+| --- | --- |
+| `/repo <dir> <task>` | Start a new session in an allowlisted directory under `WALKCODE_WORKSPACE_ROOTS` |
+| `/status` | Show live session health, model, context usage, and native resume ID |
+| `/sessions` | List active sessions in the current chat |
+| `/takeover` | Take over a read-only terminal session from IM |
+| `/model` | Inspect or switch the active model (filtered to models actually served by your provider) |
+| `/diff` | Inspect uncommitted `git diff` in the session's working directory |
+| `/reload` | Restart the agent backend to pick up new MCPs/config while preserving conversation context |
+| `/commands` | Print the full WalkCode + agent-native command menu for this bot |
+
+<details>
+<summary><strong>Agent-native slash commands supported in chat</strong></summary>
+
+- **Claude Code**: `/clear`, `/compact`, `/context`, `/usage`, `/effort`, `/init`, `/mcp`, `/config`, `/rename`, `/review`, `/security_review`
+- **OpenAI Codex**: `/clear`, `/new`, `/compact`, `/review`, `/init`, `/effort`, `/mcp`
+- **Antigravity CLI**: `/clear`, `/new`, `/compact`, `/effort`, `/plan`, `/goal`, `/grill-me`, `/boost`, `/teamwork`, `/browser`, `/schedule` *(starter commands like `/goal`, `/plan`, and `/boost` can launch a brand-new topic directly)*
+
+</details>
+
+---
+
+## Optional: Local Traffic Inspection (`claude-tap`)
+
+Inspect exact upstream system prompts, tool calls, and token usage across Claude profiles with [claude-tap](https://github.com/liaohch3/claude-tap) without exposing keys on CLI args:
+
+```bash
+uv tool install claude-tap
+./scripts/claude-tap-setup.sh init    # Generate ~/.walkcode/claude-tap/taps.conf
+./scripts/claude-tap-setup.sh apply   # Start launchd proxies & wire WALKCODE_CLAUDE_ANTHROPIC_BASE_URL
+./scripts/claude-tap-setup.sh remove  # Teardown and restore direct connections
+```
+
+Full setup and upstream modes (OAuth, Vertex gateway, native Vertex) are documented in [docs/claude-tap-deploy.md](docs/claude-tap-deploy.md).
+
+---
+
+## Documentation
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Runtime boundaries, durable delivery, outbox, single-writer fencing, and code map
+- [docs/lark-profile-deploy.md](docs/lark-profile-deploy.md) — Multi-profile Feishu/Lark deployment, bot permissions, hook wiring, and `launchd` templates
+- [docs/channel-native-local-deploy.md](docs/channel-native-local-deploy.md) — Runtime operations reference, `/reload`, module-level debug gates, and troubleshooting
+- [docs/claude-tap-deploy.md](docs/claude-tap-deploy.md) — Local `claude-tap` reverse proxy dashboard setup
+- [docs/adr/](docs/adr/) — Architecture Decision Records
+- [.env.example](.env.example) — Annotated reference of all environment variables
+
+---
+
+## Development
+
+```bash
+# Run the full test suite (1,200+ tests)
+uv run python -m unittest discover -s tests -p "test_*.py"
+
+# Run module-level diagnostics against a local profile
+uv run --with claude-agent-sdk --with lark-oapi \
+  python scripts/channel_native_debug.py --env-file ~/.walkcode/work-claude.env lark
+```
+
+## License
+
+[MIT](LICENSE)
