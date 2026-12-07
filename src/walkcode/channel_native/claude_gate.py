@@ -83,7 +83,17 @@ ANTIGRAVITY_DEFAULT_GATE_TOOLS = frozenset(
         "call_mcp_tool",
     }
 )
-_EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+_ANTIGRAVITY_EDIT_TOOLS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+        "notebook_edit",
+    }
+)
+_EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"}) | _ANTIGRAVITY_EDIT_TOOLS
 
 KIND_PERMISSION = "permission"
 KIND_ASK_USER = "ask_user_question"
@@ -383,25 +393,60 @@ def ask_updated_input(tool_input: dict[str, Any], answers: dict[Any, Any]) -> di
     return {"questions": questions, "answers": answers_map}
 
 
+_COMPOUND_SHELL_TOKENS = ("&&", "||", ";", "|", "&", ">", "<", "`", "$(", "\n", "\r")
+
+
+def _command_pattern_covers(pattern: str, command: str) -> bool:
+    pattern = str(pattern or "").strip()
+    cmd = str(command or "").strip()
+    if not pattern or not cmd or pattern.lower().startswith("regex:"):
+        # Stay conservative on regex/empty rules rather than risk over-suppressing.
+        return False
+    if pattern == "*":
+        return True
+    if pattern.endswith(":*"):
+        prefix = pattern[:-2].strip()
+        if not prefix:
+            return False
+        if any(token in cmd for token in _COMPOUND_SHELL_TOKENS):
+            return False
+        return cmd == prefix or cmd.startswith(prefix + " ") or cmd.startswith(prefix + "\t")
+    return cmd == pattern
+
+
 def _allow_rule_covers(rule: str, tool_name: str, tool_input: dict[str, Any]) -> bool:
     rule = str(rule or "").strip()
     if not rule:
         return False
     if rule == tool_name or rule == f"{tool_name}(*)":
         return True
+    if tool_name == "run_command":
+        if rule in {"command", "command(*)"}:
+            return True
+        cmd_match = re.fullmatch(r"command\((.+)\)", rule)
+        if cmd_match is not None:
+            command = str(tool_input.get("CommandLine") or tool_input.get("command") or "")
+            return _command_pattern_covers(cmd_match.group(1), command)
+    if tool_name in _ANTIGRAVITY_EDIT_TOOLS and rule in {"write_file", "write_file(*)"}:
+        return True
+    if (
+        tool_name == "call_mcp_tool"
+        or tool_name.startswith("mcp__")
+        or tool_name.startswith("mcp_")
+    ) and rule in {"mcp", "mcp(*)"}:
+        return True
     match = re.fullmatch(rf"{re.escape(tool_name)}\((.+)\)", rule)
     if match is None:
         return False
-    if tool_name != "Bash":
-        # Non-Bash argument rules (e.g. WebFetch(domain:...)) are not evaluated
-        # here; treat as not covering so the gate stays on the safe side.
-        return False
-    pattern = match.group(1).strip()
-    command = str(tool_input.get("command", "") or "")
-    if pattern.endswith(":*"):
-        prefix = pattern[:-2].strip()
-        return bool(prefix) and command.startswith(prefix)
-    return command.strip() == pattern
+    if tool_name == "Bash":
+        command = str(tool_input.get("command", "") or "")
+        return _command_pattern_covers(match.group(1), command)
+    if tool_name == "run_command":
+        command = str(tool_input.get("CommandLine") or tool_input.get("command") or "")
+        return _command_pattern_covers(match.group(1), command)
+    # Non-command argument rules (e.g. WebFetch(domain:...)) are not
+    # evaluated here; treat as not covering so the gate stays safe.
+    return False
 
 
 def _classify_prompt_tool(
@@ -418,17 +463,18 @@ def _classify_prompt_tool(
         return KIND_ASK_USER
     if ask_only:
         return ""
-    permission_mode = str(permission_mode or "").strip()
-    # bypassPermissions auto-allows and plan's engine handles its own gating,
-    # so abstaining is safe. dontAsk deliberately STAYS gated: it means "don't
-    # prompt the terminal", and its native fallback is auto-deny — exactly the
-    # case where a channel-side approval card is the only way to say yes.
-    if permission_mode in {"bypassPermissions", "plan"}:
+    permission_mode_lower = str(permission_mode or "").strip().lower()
+    # bypassPermissions / always-proceed auto-allow, and plan's engine handles
+    # its own gating, so abstaining is safe. dontAsk deliberately STAYS gated:
+    # it means "don't prompt the terminal", and its native fallback is auto-deny
+    # — exactly the case where a channel-side approval card is the only way to
+    # say yes.
+    if permission_mode_lower in {"bypasspermissions", "plan", "always-proceed"}:
         return ""
     gated_names = set(gate_tools) if gate_tools else set(DEFAULT_GATE_TOOLS)
     if name not in gated_names and not name.startswith("mcp__") and not name.startswith("mcp_"):
         return ""
-    if permission_mode == "acceptEdits" and name in _EDIT_TOOLS:
+    if permission_mode_lower in {"acceptedits", "accept-edits"} and name in _EDIT_TOOLS:
         return ""
     for rule in allow_rules or []:
         if _allow_rule_covers(rule, name, tool_input):
@@ -503,6 +549,23 @@ def profile_allow_rules(config_dir: str | Path) -> list[str]:
     if not isinstance(allow, list):
         return []
     return [str(rule) for rule in allow if str(rule or "").strip()]
+
+
+def antigravity_settings_permissions(settings_path: str | Path) -> tuple[str, list[str]]:
+    """Best-effort read of ``toolPermission`` and ``permissions.allow`` from Antigravity settings.json."""
+    if not settings_path:
+        return "", []
+    settings = _read_json(Path(settings_path).expanduser())
+    if not settings:
+        return "", []
+    tool_permission = str(settings.get("toolPermission", "") or "").strip()
+    permissions = settings.get("permissions")
+    allow_rules: list[str] = []
+    if isinstance(permissions, dict):
+        allow = permissions.get("allow")
+        if isinstance(allow, list):
+            allow_rules = [str(rule) for rule in allow if str(rule or "").strip()]
+    return tool_permission, allow_rules
 
 
 def pre_tool_use_output(

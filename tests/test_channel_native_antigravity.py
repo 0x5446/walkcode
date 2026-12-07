@@ -1202,6 +1202,7 @@ class AntigravityTuiParityTests(unittest.IsolatedAsyncioTestCase):
                     "LARK_ALLOWED_OPEN_IDS": "ou_owner",
                     "WALKCODE_STATE_PATH": str(state_path),
                     "WALKCODE_CWD": tmp,
+                    "WALKCODE_ANTIGRAVITY_GEMINI_DIR": str(Path(tmp) / "gemini"),
                 }
             )
             acp_client = _FakeAcpClient()
@@ -1522,6 +1523,7 @@ class AntigravityTuiParityTests(unittest.IsolatedAsyncioTestCase):
                     "LARK_ALLOWED_OPEN_IDS": "ou_owner",
                     "WALKCODE_STATE_PATH": str(state_path),
                     "WALKCODE_CWD": tmp,
+                    "WALKCODE_ANTIGRAVITY_GEMINI_DIR": str(Path(tmp) / "gemini"),
                 }
             )
             acp_client = _FakeAcpClient()
