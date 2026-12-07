@@ -13,6 +13,10 @@
 
 [English](README.md) | **简体中文**
 
+<br />
+
+<img src="docs/assets/walkcode-demo.gif" alt="WalkCode 演示 — 终端实时镜像、飞书审批卡片、一键接管与终端无缝夺回" width="100%" />
+
 </div>
 
 ---
@@ -259,27 +263,12 @@ WALKCODE_ENV_FILE=~/.walkcode/work-claude.env walkcode native serve
 
 ---
 
-## 可选：本地流量观测代理（`claude-tap`）
-
-想查看各 Claude Profile 实际发往上游的 system prompt、工具调用与 token 消耗，可接入本地 [claude-tap](https://github.com/liaohch3/claude-tap) 反向代理看板（密钥不会出现在命令行参数中）：
-
-```bash
-uv tool install claude-tap
-./scripts/claude-tap-setup.sh init    # 生成 ~/.walkcode/claude-tap/taps.conf 模板
-./scripts/claude-tap-setup.sh apply   # 启动 launchd 代理并写入 WALKCODE_CLAUDE_ANTHROPIC_BASE_URL
-./scripts/claude-tap-setup.sh remove  # 一键关闭并恢复直连
-```
-
-详见 [docs/claude-tap-deploy.md](docs/claude-tap-deploy.md)。
-
----
-
 ## 文档导航
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) —— 运行时边界、持久化投递、单写栅栏与代码结构
 - [docs/lark-profile-deploy.md](docs/lark-profile-deploy.md) —— 多 Profile 飞书/Lark 部署、机器人权限、Hook 配置与 `launchd` 模板
 - [docs/channel-native-local-deploy.md](docs/channel-native-local-deploy.md) —— 运行时运维参考、`/reload`、模块级调试门禁与排障
-- [docs/claude-tap-deploy.md](docs/claude-tap-deploy.md) —— 本地 `claude-tap` 代理看板部署指南
+- [docs/claude-tap-deploy.md](docs/claude-tap-deploy.md) —— 可选：通过本地 `claude-tap` 代理观测 Claude 上游流量
 - [docs/adr/](docs/adr/) —— 架构决策记录（ADR）
 - [.env.example](.env.example) —— 全量环境变量注释参考
 

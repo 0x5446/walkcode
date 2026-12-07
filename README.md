@@ -13,6 +13,10 @@ A channel-native Feishu / Lark runtime for **Claude Code**, **OpenAI Codex**, an
 
 **English** | [简体中文](README_ZH.md)
 
+<br />
+
+<img src="docs/assets/walkcode-demo.gif" alt="WalkCode Demo — Live Terminal Mirror, HITL Approval Card, One-Tap Takeover, and Terminal Reclaim" width="100%" />
+
 </div>
 
 ---
@@ -259,27 +263,12 @@ Upgrade or uninstall anytime:
 
 ---
 
-## Optional: Local Traffic Inspection (`claude-tap`)
-
-Inspect exact upstream system prompts, tool calls, and token usage across Claude profiles with [claude-tap](https://github.com/liaohch3/claude-tap) without exposing keys on CLI args:
-
-```bash
-uv tool install claude-tap
-./scripts/claude-tap-setup.sh init    # Generate ~/.walkcode/claude-tap/taps.conf
-./scripts/claude-tap-setup.sh apply   # Start launchd proxies & wire WALKCODE_CLAUDE_ANTHROPIC_BASE_URL
-./scripts/claude-tap-setup.sh remove  # Teardown and restore direct connections
-```
-
-Full setup and upstream modes (OAuth, Vertex gateway, native Vertex) are documented in [docs/claude-tap-deploy.md](docs/claude-tap-deploy.md).
-
----
-
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Runtime boundaries, durable delivery, outbox, single-writer fencing, and code map
 - [docs/lark-profile-deploy.md](docs/lark-profile-deploy.md) — Multi-profile Feishu/Lark deployment, bot permissions, hook wiring, and `launchd` templates
 - [docs/channel-native-local-deploy.md](docs/channel-native-local-deploy.md) — Runtime operations reference, `/reload`, module-level debug gates, and troubleshooting
-- [docs/claude-tap-deploy.md](docs/claude-tap-deploy.md) — Local `claude-tap` reverse proxy dashboard setup
+- [docs/claude-tap-deploy.md](docs/claude-tap-deploy.md) — Optional: inspect Claude upstream traffic via a local `claude-tap` proxy
 - [docs/adr/](docs/adr/) — Architecture Decision Records
 - [.env.example](.env.example) — Annotated reference of all environment variables
 
