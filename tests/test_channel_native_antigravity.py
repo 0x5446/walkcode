@@ -1234,6 +1234,155 @@ class AntigravityTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(all_deltas, ["请打开链接并输入授权码 ABCD-1234", "授权已完成！"])
         self.assertEqual(collected[-1].type, AgentEventType.TURN_COMPLETED)
 
+    async def test_silence_ceiling_clears_active_prompt_and_stops_runner_loop(self) -> None:
+        """Regression for deep-review Critical #1: hitting event_silence_ceiling must
+        pop _active_prompts so Orchestrator's runner() exits instead of looping forever.
+        """
+        client = _FakeAcpClient()
+        transport = AntigravityAcpTransport(client=client, event_silence_ceiling=0.05)
+        channel = FakeChannelAdapter(
+            "lark",
+            ChannelCapabilities(editable_message=True, private_callback_ack=True, attachment_download=True),
+        )
+        orch = Orchestrator(
+            sessions=SessionRegistry(),
+            interactions=InteractionStore(),
+            outbox=DurableOutbox(),
+            channels={"lark": channel},
+            transports={"antigravity_acp": transport},
+            authz=AuthorizationStore(),
+            defer_event_drain=True,
+        )
+        binding = ChannelBinding("lark", "bot", "oc_chat", "omt_timeout", "om_root")
+        owner = ActorRef("lark", "ou_owner", "Owner")
+        session = await orch.start_session(binding, "antigravity_acp", "/tmp/repo", owner)
+
+        await orch.submit_user_input(
+            session.session_id, TurnInput(text="hang forever"), actor=owner, generation=session.generation
+        )
+        for _ in range(80):
+            if session.lifecycle_state == "ERROR_RECOVERABLE" and not orch._handle_event_drains:
+                break
+            await asyncio.sleep(0.01)
+
+        self.assertEqual(session.lifecycle_state, "ERROR_RECOVERABLE")
+        self.assertEqual(orch._handle_event_drains, {})
+        self.assertEqual(transport._active_prompts, {})
+
+    async def test_unsolicited_message_during_terminal_yield_is_not_dropped_or_stranded(self) -> None:
+        """Regression for deep-review Critical #2 & #3: an unsolicited message arriving
+        while _turn_event_stream is yielding TURN_COMPLETED (or while runner() refreshes
+        the status card) must neither be stolen by a lingering get_task nor stranded.
+        """
+        client = _FakeAcpClient()
+        transport = AntigravityAcpTransport(
+            client=client,
+            unsolicited_settle_grace=0.04,
+            unsolicited_thinking_grace=0.15,
+        )
+        channel = FakeChannelAdapter(
+            "lark",
+            ChannelCapabilities(editable_message=True, private_callback_ack=True, attachment_download=True),
+        )
+        injected_during_refresh = False
+
+        orig_send = channel.send_view
+
+        async def _hooked_send(binding, view):
+            nonlocal injected_during_refresh
+            res = await orig_send(binding, view)
+            if not injected_during_refresh and view.get("type") == "turn_delta" and "FIRST_DONE" in str(view.get("text", "")):
+                injected_during_refresh = True
+                # Push an unsolicited cron alert RIGHT WHILE the turn is yielding its terminal events!
+                client.push_session_message(
+                    "conv-1",
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "conv-1",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": "LATE_UNSOLICITED_ALERT"},
+                            },
+                        },
+                    },
+                )
+                client.push_session_message(
+                    "conv-1",
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "conv-1",
+                            "update": {"sessionUpdate": "usage_update", "used": 100, "size": 1048576},
+                        },
+                    },
+                )
+            return res
+
+        channel.send_view = _hooked_send  # type: ignore[method-assign]
+
+        def _finish(req_id, params, fut, cli):
+            sid = params["sessionId"]
+            cli.queue_for(sid).put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "FIRST_DONE"}},
+                    },
+                }
+            )
+            fut.set_result({"jsonrpc": "2.0", "result": {"stopReason": "end_turn"}})
+
+        client.prompt_handler = _finish
+        orch = Orchestrator(
+            sessions=SessionRegistry(),
+            interactions=InteractionStore(),
+            outbox=DurableOutbox(),
+            channels={"lark": channel},
+            transports={"antigravity_acp": transport},
+            authz=AuthorizationStore(),
+            defer_event_drain=True,
+        )
+        binding = ChannelBinding("lark", "bot", "oc_chat", "omt_winddown", "om_root")
+        owner = ActorRef("lark", "ou_owner", "Owner")
+        session = await orch.start_session(binding, "antigravity_acp", "/tmp/repo", owner)
+
+        await orch.submit_user_input(
+            session.session_id, TurnInput(text="first"), actor=owner, generation=session.generation
+        )
+        for _ in range(100):
+            if "LATE_UNSOLICITED_ALERT" in channel.rendered_text() and not orch._handle_event_drains:
+                break
+            await asyncio.sleep(0.01)
+
+        self.assertIn("FIRST_DONE", channel.rendered_text())
+        self.assertIn("LATE_UNSOLICITED_ALERT", channel.rendered_text())
+        self.assertEqual(session.lifecycle_state, "IDLE")
+
+    async def test_stream_failure_cleans_up_active_prompt_and_wakeups(self) -> None:
+        client = _FakeAcpClient()
+        transport = AntigravityAcpTransport(client=client)
+        handle = await transport.launch(LaunchSpec(cwd="/tmp/repo", session_id="sess-fail-clean"))
+
+        def _crash(_req_id, params, fut, cli):
+            cli.alive = False
+            fut.set_exception(TransportUnavailable("wire died"))
+            cli.queue_for(params["sessionId"]).put_nowait(
+                _AcpStreamFailure(TransportUnavailable("wire died"), 1)
+            )
+
+        client.prompt_handler = _crash
+        await transport.submit_turn(handle, TurnInput(text="boom"), "idem-boom")
+        events = [ev async for ev in await transport.events(handle)]
+        self.assertEqual([e.type for e in events], [AgentEventType.SESSION_ERROR])
+        self.assertEqual(transport._active_prompts, {})
+        self.assertEqual(transport._prompt_wakeups, {})
+        self.assertEqual(transport._conv_to_handle, {})
+
     async def test_goal_marker_only_final_iteration_preserves_full_narration_as_final_delta(self) -> None:
         client = _FakeAcpClient()
         transport = AntigravityAcpTransport(client=client)

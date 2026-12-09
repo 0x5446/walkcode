@@ -1104,6 +1104,56 @@ class CodexAppServerTransportTests(unittest.TestCase):
         self.assertNotIn("没有返回任何内容", rendered)
         self.assertEqual(state, "IDLE")
 
+    def test_silence_ceiling_clears_active_turn_so_runner_does_not_loop(self):
+        # Regression for deep-review Critical #1: when Codex hits event_silence_ceiling
+        # without turn/completed, _active_turns must be cleared so runner() stops cleanly.
+        class _SilentCodexClient(_FakeCodexClient):
+            def __init__(self):
+                super().__init__()
+                self.event_calls = 0
+
+            async def request(self, method, params):
+                if method == "turn/start":
+                    return {"turn": {"id": "turn-silent"}}
+                return await super().request(method, params)
+
+            async def events(self, thread_id):
+                self.event_calls += 1
+                return []
+
+        async def scenario():
+            client = _SilentCodexClient()
+            transport = CodexAppServerTransport(client=client, event_silence_ceiling=0)
+            channel = FakeChannelAdapter(
+                "lark",
+                ChannelCapabilities(editable_message=True, private_callback_ack=True, attachment_download=True),
+            )
+            orch = Orchestrator(
+                sessions=SessionRegistry(),
+                interactions=InteractionStore(),
+                outbox=DurableOutbox(),
+                channels={"lark": channel},
+                transports={"codex_app_server": transport},
+                authz=AuthorizationStore(),
+                defer_event_drain=True,
+            )
+            binding = ChannelBinding("lark", "bot", "oc_chat", "omt_codex_silent", "om_root")
+            owner = ActorRef("lark", "ou_owner", "Owner")
+            session = await orch.start_session(binding, "codex_app_server", "/tmp/project", owner)
+            await orch.submit_user_input(
+                session.session_id, TurnInput(text="hello"), actor=owner, generation=session.generation
+            )
+            for _ in range(50):
+                if not orch._handle_event_drains:
+                    break
+                await asyncio.sleep(0.01)
+            return client.event_calls, dict(transport._active_turns), dict(orch._handle_event_drains)
+
+        calls, active_turns, drains = asyncio.run(scenario())
+        self.assertEqual(calls, 1)
+        self.assertEqual(active_turns, {})
+        self.assertEqual(drains, {})
+
     def test_legacy_event_msg_of_another_turn_does_not_end_our_drain(self):
         # deep-review v0.14.28 r2 (consistency): the event_msg shape keeps its
         # turn id in payload.turn_id; a foreign task_complete there must not be
