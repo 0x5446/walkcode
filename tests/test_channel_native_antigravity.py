@@ -106,6 +106,15 @@ class _FakeAcpClient:
         ]
         self.prompt_handler = None
         self.fail_methods: dict[str, str] = {}
+        self._session_message_callback = None
+
+    def set_session_message_callback(self, callback) -> None:
+        self._session_message_callback = callback
+
+    def push_session_message(self, session_id: str, message: dict) -> None:
+        self.queue_for(session_id).put_nowait(message)
+        if self._session_message_callback is not None:
+            self._session_message_callback(session_id, message)
 
     def is_alive(self) -> bool:
         return self.alive
@@ -829,6 +838,284 @@ class AntigravityTransportTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(events[0].payload["text"], "Step 1 done")
         self.assertEqual(events[1].payload["text"], "Step 2 done")
+
+    async def test_mid_turn_followup_prompt_supersession_does_not_drop_reply_or_warn(self) -> None:
+        """Reproduces the 10:02 AM incident: a follow-up session/prompt arrives while
+        the first prompt is still thinking, causing agy to immediately resolve the first
+        RPC with an empty end_turn and stream the merged turn's output onto the second RPC.
+        """
+        client = _FakeAcpClient()
+        prompt_futures: list[tuple[int, asyncio.Future]] = []
+
+        def _handle_prompt(req_id, params, fut, fake_client):
+            prompt_futures.append((req_id, fut))
+            if len(prompt_futures) == 2:
+                # agy immediately supersedes req #1 with an empty end_turn (no usage).
+                _first_id, first_fut = prompt_futures[0]
+                if not first_fut.done():
+                    first_fut.set_result({"jsonrpc": "2.0", "result": {"stopReason": "end_turn"}})
+
+        client.prompt_handler = _handle_prompt
+        transport = AntigravityAcpTransport(client=client)
+        channel = FakeChannelAdapter(
+            "lark",
+            ChannelCapabilities(editable_message=True, private_callback_ack=True, attachment_download=True),
+        )
+        orch = Orchestrator(
+            sessions=SessionRegistry(),
+            interactions=InteractionStore(),
+            outbox=DurableOutbox(),
+            channels={"lark": channel},
+            transports={"antigravity_acp": transport},
+            authz=AuthorizationStore(),
+            defer_event_drain=True,
+        )
+        binding = ChannelBinding("lark", "bot", "oc_chat", "omt_overlap", "om_root")
+        owner = ActorRef("lark", "ou_owner", "Owner")
+        session = await orch.start_session(binding, "antigravity_acp", "/tmp/repo", owner)
+
+        # Prompt #1 submitted; drain starts and is waiting while model thinks.
+        res1 = await orch.submit_user_input(
+            session.session_id, TurnInput(text="yes"), actor=owner, generation=session.generation
+        )
+        self.assertTrue(res1.accepted)
+        await asyncio.sleep(0.01)
+
+        # Prompt #2 submitted mid-turn BEFORE prompt #1 produces any output.
+        res2 = await orch.submit_user_input(
+            session.session_id, TurnInput(text="定时巡检建上"), actor=owner, generation=session.generation
+        )
+        self.assertTrue(res2.accepted)
+        await asyncio.sleep(0.02)
+
+        # Drain must still be alive (NOT exited with EMPTY_TURN_NOTICE).
+        self.assertNotIn("没有返回任何内容", channel.rendered_text())
+
+        # Now agy executes tool + streams final answer and resolves req #2.
+        sid = session.transport_ref["conversation_id"]
+        client.push_session_message(
+            sid,
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-cron",
+                        "name": "schedule",
+                        "status": "in_progress",
+                        "title": "Run schedule",
+                    },
+                },
+            },
+        )
+        client.push_session_message(
+            sid,
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "定时巡检已建好并实测跑通"},
+                    },
+                },
+            },
+        )
+        prompt_futures[1][1].set_result(
+            {
+                "jsonrpc": "2.0",
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 500, "outputTokens": 40},
+                },
+            }
+        )
+        # Wait for background drain to finish.
+        for _ in range(50):
+            if session.lifecycle_state == "IDLE" and not orch._handle_event_drains:
+                break
+            await asyncio.sleep(0.01)
+
+        rendered = channel.rendered_text()
+        self.assertIn("定时巡检已建好并实测跑通", rendered)
+        self.assertNotIn("没有返回任何内容", rendered)
+        self.assertEqual(session.lifecycle_state, "IDLE")
+
+    async def test_mid_turn_followup_stdin_drain_race_does_not_emit_empty_completion(self) -> None:
+        """If agy resolves prompt #1 BEFORE start_request(prompt #2) returns (during stdin.drain()),
+        _submitting_prompts holds off finalizing prompt #1 until prompt #2 is installed.
+        """
+        first_fut_holder: list[asyncio.Future] = []
+        second_fut_holder: list[asyncio.Future] = []
+
+        class _RacingClient(_FakeAcpClient):
+            async def start_request(self, method: str, params: dict):
+                self.requests.append((method, dict(params)))
+                req_id = self.next_req_id
+                self.next_req_id += 1
+                fut: asyncio.Future = asyncio.get_running_loop().create_future()
+                if len(first_fut_holder) == 0:
+                    first_fut_holder.append(fut)
+                else:
+                    # Simulate agy resolving req #1 while start_request(req #2) is still awaiting stdin.drain()!
+                    first_fut_holder[0].set_result({"jsonrpc": "2.0", "result": {"stopReason": "end_turn"}})
+                    await asyncio.sleep(0.01)
+                    second_fut_holder.append(fut)
+                return req_id, fut
+
+        client = _RacingClient()
+        transport = AntigravityAcpTransport(client=client)
+        handle = await transport.launch(LaunchSpec(cwd="/tmp/repo", session_id="sess-race"))
+        await transport.submit_turn(handle, TurnInput(text="first"), "idem-1")
+
+        collected = []
+
+        async def _consume():
+            async for ev in await transport.events(handle):
+                collected.append(ev)
+
+        drain_task = asyncio.create_task(_consume())
+        await asyncio.sleep(0.01)
+
+        await transport.submit_turn(handle, TurnInput(text="second"), "idem-2")
+        await asyncio.sleep(0.01)
+        self.assertFalse(drain_task.done())
+
+        sid = handle.ref["conversation_id"]
+        client.push_session_message(
+            sid,
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Merged answer"}},
+                },
+            },
+        )
+        second_fut_holder[0].set_result({"jsonrpc": "2.0", "result": {"stopReason": "end_turn"}})
+        await asyncio.wait_for(drain_task, timeout=2.0)
+
+        self.assertEqual([e.type for e in collected], [AgentEventType.TURN_DELTA, AgentEventType.TURN_COMPLETED])
+        self.assertEqual(collected[0].payload["text"], "Merged answer")
+
+    async def test_unsolicited_daemon_cron_wakeup_delivers_message_while_idle(self) -> None:
+        """When an IsDaemon schedule cron fires while a session is IDLE (no active session/prompt),
+        unsolicited session/update notifications wake a drain and deliver the alert to the channel.
+        """
+        client = _FakeAcpClient()
+
+        def _finish_immediately(req_id, params, fut, cli):
+            sid = params["sessionId"]
+            cli.queue_for(sid).put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "CRON_SET"}},
+                    },
+                }
+            )
+            fut.set_result({"jsonrpc": "2.0", "result": {"stopReason": "end_turn"}})
+
+        client.prompt_handler = _finish_immediately
+        transport = AntigravityAcpTransport(
+            client=client,
+            unsolicited_settle_grace=0.05,
+            unsolicited_thinking_grace=0.2,
+        )
+        channel = FakeChannelAdapter(
+            "lark",
+            ChannelCapabilities(editable_message=True, private_callback_ack=True, attachment_download=True),
+        )
+        orch = Orchestrator(
+            sessions=SessionRegistry(),
+            interactions=InteractionStore(),
+            outbox=DurableOutbox(),
+            channels={"lark": channel},
+            transports={"antigravity_acp": transport},
+            authz=AuthorizationStore(),
+            defer_event_drain=True,
+        )
+        binding = ChannelBinding("lark", "bot", "oc_chat", "omt_cron", "om_root")
+        owner = ActorRef("lark", "ou_owner", "Owner")
+        session = await orch.start_session(binding, "antigravity_acp", "/tmp/repo", owner)
+
+        await orch.submit_user_input(
+            session.session_id, TurnInput(text="set cron"), actor=owner, generation=session.generation
+        )
+        for _ in range(50):
+            if session.lifecycle_state == "IDLE" and not orch._handle_event_drains:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIn("CRON_SET", channel.rendered_text())
+        self.assertEqual(session.lifecycle_state, "IDLE")
+
+        # Later, with NO active prompt and NO drain task, the daemon cron fires!
+        sid = session.transport_ref["conversation_id"]
+        client.push_session_message(
+            sid,
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "CRON_FIRED: 备案已通过"}},
+                },
+            },
+        )
+        client.push_session_message(
+            sid,
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "usage_update", "used": 2500, "size": 1048576},
+                },
+            },
+        )
+
+        for _ in range(80):
+            if "CRON_FIRED: 备案已通过" in channel.rendered_text() and not orch._handle_event_drains:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIn("CRON_FIRED: 备案已通过", channel.rendered_text())
+        self.assertEqual(session.lifecycle_state, "IDLE")
+
+        # A silent cron wakeup (thought + usage only, no output) must NOT post EMPTY_TURN_NOTICE.
+        client.push_session_message(
+            sid,
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "still IN_REVIEW, stay silent"}},
+                },
+            },
+        )
+        client.push_session_message(
+            sid,
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "usage_update", "used": 2600, "size": 1048576},
+                },
+            },
+        )
+        for _ in range(50):
+            if not orch._handle_event_drains:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.08)
+        self.assertNotIn("没有返回任何内容", channel.rendered_text())
 
     async def test_goal_marker_only_final_iteration_preserves_full_narration_as_final_delta(self) -> None:
         client = _FakeAcpClient()

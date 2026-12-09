@@ -12,6 +12,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from dataclasses import replace
@@ -339,6 +340,12 @@ class CodexAppServerTransport:
         # needs it, and without it an explicit close could only stop WalkCode
         # from listening while the agent kept running server-side.
         self._active_turns: dict[str, str] = {}
+        # Overflow FIFO of our own turns started while an earlier turn on the
+        # same thread is still draining: keeps _active_turns pointing at the
+        # turn currently draining so its remaining deltas are never dropped,
+        # and lets Orchestrator's runner() immediately drain the queued turn
+        # once the earlier turn closes (via has_pending_turn).
+        self._queued_turns: dict[str, deque[str]] = {}
         # Every turn this transport started, kept past turn completion (the
         # Stop hook lands around the same moment and is drained later). The
         # runtime asks started_turn() to tell our own hooks from a TUI's:
@@ -393,6 +400,42 @@ class CodexAppServerTransport:
     def started_turn(self, turn_id: str) -> bool:
         """Did this transport start ``turn_id`` (recently enough to remember)?"""
         return bool(turn_id) and turn_id in self._started_turns
+
+    def _register_active_turn(self, thread_id: str, turn_id: str) -> None:
+        if not thread_id or not turn_id:
+            return
+        current = self._active_turns.get(thread_id, "")
+        if not current or current == turn_id:
+            self._active_turns[thread_id] = turn_id
+            return
+        queue = self._queued_turns.setdefault(thread_id, deque())
+        if turn_id not in queue:
+            queue.append(turn_id)
+
+    def _finish_active_turn(self, thread_id: str, finished_turn_id: str) -> str:
+        if not thread_id:
+            return ""
+        queue = self._queued_turns.get(thread_id)
+        if self._active_turns.get(thread_id) == finished_turn_id:
+            self._active_turns.pop(thread_id, None)
+            if queue:
+                next_turn = queue.popleft()
+                if not queue:
+                    self._queued_turns.pop(thread_id, None)
+                self._active_turns[thread_id] = next_turn
+                return next_turn
+            return ""
+        if queue and finished_turn_id in queue:
+            queue.remove(finished_turn_id)
+            if not queue:
+                self._queued_turns.pop(thread_id, None)
+        return self._active_turns.get(thread_id, "")
+
+    def has_pending_turn(self, handle: TransportHandle) -> bool:
+        thread_id = str((handle.ref or {}).get("thread_id", "") or "")
+        if not thread_id or thread_id in self._released_threads:
+            return False
+        return bool(self._active_turns.get(thread_id) or self._queued_turns.get(thread_id))
 
     def _client_generation(self) -> int:
         return int(getattr(self.client, "connection_generation", 0) or 0)
@@ -706,7 +749,7 @@ class CodexAppServerTransport:
         turn = result.get("turn") if isinstance(result, dict) else None
         turn_id = str(turn.get("id", "") or "") if isinstance(turn, dict) else ""
         if thread_id and turn_id:
-            self._active_turns[thread_id] = turn_id
+            self._register_active_turn(thread_id, turn_id)
         if turn_id:
             self._started_turns[turn_id] = None
             if len(self._started_turns) > CODEX_STARTED_TURNS_LIMIT:
@@ -735,7 +778,7 @@ class CodexAppServerTransport:
     def _claim_compaction_turn(self, thread_id: str, turn_id: str) -> None:
         self._compacting.discard(thread_id)
         self._pending_starts.discard(thread_id)
-        self._active_turns[thread_id] = turn_id
+        self._register_active_turn(thread_id, turn_id)
         self._started_turns[turn_id] = None
         if len(self._started_turns) > CODEX_STARTED_TURNS_LIMIT:
             del self._started_turns[next(iter(self._started_turns))]
@@ -947,7 +990,7 @@ class CodexAppServerTransport:
             own_traffic = False
             delta_parts: list[str] = []
             delta_model = ""
-            for raw_event in raw_events:
+            for index, raw_event in enumerate(raw_events):
                 event_turn = _codex_message_turn_id(raw_event)
                 if not own_turn and event_turn and thread_id in self._compacting:
                     if self.started_turn(event_turn):
@@ -1001,13 +1044,14 @@ class CodexAppServerTransport:
                     # agent must not be described as "waiting for you".
                     parked_on_human = False
                 if event.type == AgentEventType.TURN_COMPLETED:
-                    turn_closed = True
-            if turn_closed and thread_id:
-                # Only if it is still the turn that just closed: the consumer
-                # may have submitted the next turn while the completion was
-                # yielded, and that turn's id must survive for its drain.
-                if self._active_turns.get(thread_id) == own_turn:
-                    self._active_turns.pop(thread_id, None)
+                    next_turn = self._finish_active_turn(thread_id, own_turn)
+                    if next_turn and index < len(raw_events) - 1:
+                        # A queued turn's events already arrived later in this
+                        # same batch: promote immediately so we don't drop them.
+                        own_turn = next_turn
+                        turn_closed = False
+                    else:
+                        turn_closed = True
             if delta_parts:
                 delta_payload: dict[str, Any] = {"text": "".join(delta_parts)}
                 if delta_model:
@@ -1123,6 +1167,7 @@ class CodexAppServerTransport:
         """
         thread_id = str((handle.ref or {}).get("thread_id", "") or "")
         turn_id = self._active_turns.pop(thread_id, "")
+        self._queued_turns.pop(thread_id, None)
         self._env_context_pending.discard(thread_id)
         self._env_context_delivered.discard(thread_id)
         self._thread_models.pop(thread_id, None)
@@ -1189,6 +1234,7 @@ class CodexAppServerTransport:
         self._pending_starts.clear()
         self._parked_turns.clear()
         self._active_turns.clear()
+        self._queued_turns.clear()
         self._compacting.clear()
         # A new server holds none of them; resume_thread's "no rollout found"
         # fallback takes over for these.

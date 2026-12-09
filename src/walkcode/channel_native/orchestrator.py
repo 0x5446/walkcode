@@ -500,6 +500,10 @@ class Orchestrator:
         # thousands of no-op card patches per day).
         # session_id -> (status card message_id, view fingerprint)
         self._status_card_fingerprints: dict[str, tuple[str, str]] = {}
+        for transport in self.transports.values():
+            register_activity = getattr(transport, "set_activity_callback", None)
+            if callable(register_activity):
+                register_activity(self._on_transport_unsolicited_activity)
 
     async def start_session(
         self,
@@ -708,6 +712,32 @@ class Orchestrator:
         await self.refresh_session_status_card(session)
         return SubmitResult(True)
 
+    def _on_transport_unsolicited_activity(self, handle_id: str) -> None:
+        """Attach a background drain when a live idle handle receives unsolicited
+        server-pushed activity (e.g. an Antigravity daemon schedule/cron wakeup).
+        """
+        if not handle_id:
+            return
+        existing = self._handle_event_drains.get(handle_id)
+        if existing is not None and not existing.done():
+            return
+        for session in self.sessions.iter_sessions():
+            if session.status == "stopped":
+                continue
+            if not (session.writer_owner and session.writer_owner.kind == "orchestrator"):
+                continue
+            if str(session.transport_ref.get("handle_id", "")) != handle_id:
+                continue
+            transport = self.transports.get(session.transport_kind)
+            if transport is None:
+                return
+            self._start_background_event_drain(
+                session.session_id,
+                transport,
+                self._handle_for_session(session),
+            )
+            return
+
     def _start_background_event_drain(
         self,
         session_id: str,
@@ -717,14 +747,26 @@ class Orchestrator:
         existing = self._handle_event_drains.get(handle.handle_id)
         if existing is not None and not existing.done():
             # A session-level listener is already attached to this worker; the
-            # just-submitted turn's events flow through it.
+            # just-submitted turn's events flow through it (or, for turn-scoped
+            # transports, runner() re-enters when has_pending_turn(handle) is True).
             return
 
         async def runner() -> None:
             session = self.sessions.get(session_id)
             try:
-                await self._drain_events(session, transport, handle)
-                await self.refresh_session_status_card(session)
+                has_pending = getattr(transport, "has_pending_turn", None)
+                while True:
+                    await self._drain_events(session, transport, handle)
+                    await self.refresh_session_status_card(session)
+                    if (
+                        not callable(has_pending)
+                        or session.status == "stopped"
+                        or str(session.transport_ref.get("handle_id", "")) != handle.handle_id
+                        or not has_pending(handle)
+                    ):
+                        break
+                    if session.lifecycle_state == "IDLE":
+                        session.lifecycle_state = "ACTIVE"
             except Exception as exc:
                 if (
                     session.status == "stopped"

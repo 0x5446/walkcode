@@ -13,7 +13,7 @@ import time
 import uuid
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .claude_headless import _compose_turn_text
 from .models import (
@@ -96,6 +96,39 @@ def resolve_antigravity_cli_path(explicit: str | None = None) -> str:
     if default_local.is_file() and os.access(default_local, os.X_OK):
         return str(default_local)
     return ""
+
+
+_UNSOLICITED_WAKEUP_UPDATES = frozenset(
+    {
+        "agent_message_chunk",
+        "agent_thought_chunk",
+        "tool_call",
+        "tool_call_update",
+    }
+)
+
+
+def _consume_superseded_future(future: asyncio.Future[Any]) -> None:
+    """Retrieve any exception on a superseded prompt future so asyncio stays silent."""
+    if not future.cancelled():
+        with contextlib.suppress(BaseException):
+            future.exception()
+
+
+def _is_actionable_unsolicited_message(message: dict[str, Any]) -> bool:
+    """True when an idle-session server message warrants attaching a background drain."""
+    method = str(message.get("method", "") or "")
+    if method == "session/request_permission" and "id" in message:
+        return True
+    if method != "session/update":
+        return False
+    params = message.get("params")
+    if not isinstance(params, dict):
+        return False
+    update = params.get("update")
+    if not isinstance(update, dict):
+        return False
+    return str(update.get("sessionUpdate", "") or "") in _UNSOLICITED_WAKEUP_UPDATES
 
 
 class _AcpStreamFailure:
@@ -184,6 +217,13 @@ class AntigravityAcpClient:
         self._stderr_task: asyncio.Task[None] | None = None
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=20)
         self._stream_error: BaseException | None = None
+        self._session_message_callback: Callable[[str, dict[str, Any]], None] | None = None
+
+    def set_session_message_callback(
+        self,
+        callback: Callable[[str, dict[str, Any]], None] | None,
+    ) -> None:
+        self._session_message_callback = callback
 
     @property
     def connection_generation(self) -> int:
@@ -410,6 +450,16 @@ class AntigravityAcpClient:
         session_id = str(params.get("sessionId", "") or "") if isinstance(params, dict) else ""
         if session_id:
             self.queue_for(session_id).put_nowait(message)
+            callback = self._session_message_callback
+            if callback is not None:
+                try:
+                    callback(session_id, message)
+                except Exception as exc:  # noqa: BLE001 - callback must never break reader loop
+                    _log_degrade(
+                        "antigravity_session_activity_callback_failed",
+                        session_id=session_id,
+                        error=exc,
+                    )
 
     def _fail_stream(self, error: BaseException, generation: int) -> None:
         if generation != self._connection_generation:
@@ -533,6 +583,8 @@ class AntigravityAcpTransport:
         agent: str = "",
         environment_context: str = "",
         event_silence_ceiling: float = 3600.0,
+        unsolicited_settle_grace: float = 2.0,
+        unsolicited_thinking_grace: float = 15.0,
     ):
         self.cli_path = resolve_antigravity_cli_path(cli_path) if client is None else (cli_path or "agy")
         self.mode = str(mode or "").strip()
@@ -544,6 +596,8 @@ class AntigravityAcpTransport:
         self.agent = str(agent or "").strip()
         self.environment_context = environment_context
         self.event_silence_ceiling = float(event_silence_ceiling)
+        self.unsolicited_settle_grace = float(unsolicited_settle_grace)
+        self.unsolicited_thinking_grace = float(unsolicited_thinking_grace)
         if client is not None:
             self.client = client
         elif self.cli_path:
@@ -561,10 +615,19 @@ class AntigravityAcpTransport:
             self.client = None
         # handle_id -> conversation_id (ACP sessionId)
         self._handles: dict[str, str] = {}
+        # conversation_id -> active handle_id (reverse lookup for unsolicited wakeups)
+        self._conv_to_handle: dict[str, str] = {}
         # handle_id -> cwd
         self._handle_cwds: dict[str, str] = {}
-        # handle_id -> (request_id, prompt_future)
+        # handle_id -> (request_id, prompt_future) for the latest in-flight session/prompt
         self._active_prompts: dict[str, tuple[int, asyncio.Future[dict[str, Any]]]] = {}
+        # handle_id -> wakeup event signaled whenever a new prompt starts or handle shuts down
+        self._prompt_wakeups: dict[str, asyncio.Event] = {}
+        # handle_id -> count of submit_turn calls currently awaiting stdin/start_request
+        self._submitting_prompts: dict[str, int] = {}
+        # handle_ids currently inside _turn_event_stream
+        self._active_streams: set[str] = set()
+        self._activity_callback: Callable[[str], None] | None = None
         # conversation_id -> current model id
         self._session_models: dict[str, str] = {}
         # conversation_id -> {"effort": ...}
@@ -577,6 +640,61 @@ class AntigravityAcpTransport:
         self._available_models: list[dict[str, Any]] = []
         self._available_efforts: list[str] = list(_ANTIGRAVITY_EFFORTS)
         self._logged_unhandled_updates: set[str] = set()
+        if self.client is not None:
+            register_msg_cb = getattr(self.client, "set_session_message_callback", None)
+            if callable(register_msg_cb):
+                register_msg_cb(self._on_client_session_message)
+
+    def set_activity_callback(self, callback: Callable[[str], None] | None) -> None:
+        self._activity_callback = callback
+
+    def has_pending_turn(self, handle: TransportHandle) -> bool:
+        if not self.handle_is_live(handle.handle_id):
+            return False
+        return (
+            handle.handle_id in self._active_prompts
+            or self._submitting_prompts.get(handle.handle_id, 0) > 0
+        )
+
+    def _prompt_wakeup(self, handle_id: str) -> asyncio.Event:
+        evt = self._prompt_wakeups.get(handle_id)
+        if evt is None:
+            evt = asyncio.Event()
+            self._prompt_wakeups[handle_id] = evt
+        return evt
+
+    def _signal_prompt_wakeup(self, handle_id: str) -> None:
+        evt = self._prompt_wakeups.get(handle_id)
+        if evt is not None:
+            evt.set()
+
+    def _register_handle(self, handle_id: str, conv_id: str, cwd: str) -> None:
+        self._handles[handle_id] = conv_id
+        self._conv_to_handle[conv_id] = handle_id
+        self._handle_cwds[handle_id] = cwd
+
+    def _unregister_handle(self, handle_id: str) -> str:
+        conv_id = self._handles.pop(handle_id, "")
+        if conv_id and self._conv_to_handle.get(conv_id) == handle_id:
+            self._conv_to_handle.pop(conv_id, None)
+        self._handle_cwds.pop(handle_id, None)
+        return conv_id
+
+    def _on_client_session_message(self, conv_id: str, message: dict[str, Any]) -> None:
+        if not _is_actionable_unsolicited_message(message):
+            return
+        handle_id = self._conv_to_handle.get(conv_id, "")
+        if not handle_id or not self.handle_is_live(handle_id):
+            return
+        if (
+            handle_id in self._active_streams
+            or handle_id in self._active_prompts
+            or self._submitting_prompts.get(handle_id, 0) > 0
+        ):
+            return
+        callback = self._activity_callback
+        if callback is not None:
+            callback(handle_id)
 
     def _available(self) -> bool:
         return self.client is not None
@@ -721,8 +839,7 @@ class AntigravityAcpTransport:
             current_mode=current_mode,
         )
         handle_id = f"agy-{uuid.uuid4().hex}"
-        self._handles[handle_id] = conv_id
-        self._handle_cwds[handle_id] = spec.cwd
+        self._register_handle(handle_id, conv_id, spec.cwd)
         return TransportHandle(
             handle_id=handle_id,
             transport_kind=self.kind,
@@ -755,8 +872,7 @@ class AntigravityAcpTransport:
             current_mode=current_mode,
         )
         handle_id = f"agy-{uuid.uuid4().hex}"
-        self._handles[handle_id] = resumed_id
-        self._handle_cwds[handle_id] = spec.cwd
+        self._register_handle(handle_id, resumed_id, spec.cwd)
         return TransportHandle(
             handle_id=handle_id,
             transport_kind=self.kind,
@@ -805,38 +921,64 @@ class AntigravityAcpTransport:
         if not conv_id:
             raise TransportUnavailable("Antigravity ACP handle is not active; resume required")
         prompt_text = _compose_turn_text(turn)
-        req_id, future = await self.client.start_request(
-            "session/prompt",
-            {
-                "sessionId": conv_id,
-                "prompt": [{"type": "text", "text": prompt_text}],
-            },
-        )
-        self._active_prompts[handle.handle_id] = (req_id, future)
+        self._submitting_prompts[handle.handle_id] = self._submitting_prompts.get(handle.handle_id, 0) + 1
+        try:
+            req_id, future = await self.client.start_request(
+                "session/prompt",
+                {
+                    "sessionId": conv_id,
+                    "prompt": [{"type": "text", "text": prompt_text}],
+                },
+            )
+            previous = self._active_prompts.get(handle.handle_id)
+            if previous is not None and previous[0] != req_id:
+                previous[1].add_done_callback(_consume_superseded_future)
+            self._active_prompts[handle.handle_id] = (req_id, future)
+        finally:
+            remaining = self._submitting_prompts.get(handle.handle_id, 1) - 1
+            if remaining > 0:
+                self._submitting_prompts[handle.handle_id] = remaining
+            else:
+                self._submitting_prompts.pop(handle.handle_id, None)
+            self._signal_prompt_wakeup(handle.handle_id)
 
     async def events(self, handle: TransportHandle):
         if not self._available():
             raise TransportUnavailable("Antigravity CLI (agy) is not installed or unavailable")
         conv_id = self._handles.get(handle.handle_id)
-        active = self._active_prompts.get(handle.handle_id)
-        if not conv_id or active is None:
+        if not conv_id:
             raise TransportUnavailable("Antigravity ACP handle has no active turn")
-        return self._turn_event_stream(handle, conv_id, active[0], active[1])
+        has_prompt = (
+            handle.handle_id in self._active_prompts
+            or self._submitting_prompts.get(handle.handle_id, 0) > 0
+        )
+        has_queued = not self.client.queue_for(conv_id).empty()
+        if not has_prompt and not has_queued:
+            raise TransportUnavailable("Antigravity ACP handle has no active turn")
+        return self._turn_event_stream(handle, conv_id)
 
     async def _turn_event_stream(
         self,
         handle: TransportHandle,
         conv_id: str,
-        req_id: int,
-        prompt_future: asyncio.Future[dict[str, Any]],
     ):
         queue = self.client.queue_for(conv_id)
+        wakeup = self._prompt_wakeup(handle.handle_id)
         text_buf: list[str] = []
         saw_usage_after_text = False
+        saw_usage_after_activity = False
         last_flushed_narration = ""
         tool_meta: dict[str, dict[str, Any]] = {}
         started_tools: set[str] = set()
+        open_tools: set[str] = set()
+        emitted_any = False
         quiet_since = time.monotonic()
+
+        def _has_pending_permissions() -> bool:
+            return any(
+                entry.get("session_id") == conv_id
+                for entry in self._pending_permissions.values()
+            )
 
         def _flush_narration() -> AgentEvent | None:
             nonlocal saw_usage_after_text, last_flushed_narration
@@ -854,11 +996,12 @@ class AntigravityAcpTransport:
             )
 
         def _translate_message(message: dict[str, Any]) -> list[AgentEvent]:
-            nonlocal saw_usage_after_text
+            nonlocal saw_usage_after_text, saw_usage_after_activity
             method = str(message.get("method", "") or "")
             params = message.get("params") if isinstance(message.get("params"), dict) else {}
             out: list[AgentEvent] = []
             if method == "session/request_permission" and "id" in message:
+                saw_usage_after_activity = False
                 narration = _flush_narration()
                 if narration is not None:
                     out.append(narration)
@@ -877,6 +1020,7 @@ class AntigravityAcpTransport:
                 if isinstance(content, dict) and content.get("type") == "text":
                     chunk = str(content.get("text", "") or "")
                     if chunk:
+                        saw_usage_after_activity = False
                         if saw_usage_after_text:
                             narration = _flush_narration()
                             if narration is not None:
@@ -884,6 +1028,7 @@ class AntigravityAcpTransport:
                         text_buf.append(chunk)
                 return out
             if update_type == "agent_thought_chunk":
+                saw_usage_after_activity = False
                 # A thought chunk after a usage_update marks a new internal
                 # iteration (e.g. /goal continuation), so flush the prior
                 # iteration's narration immediately instead of holding it.
@@ -895,6 +1040,7 @@ class AntigravityAcpTransport:
                 return out
             if update_type == "usage_update":
                 self._session_usage_updates[conv_id] = dict(update)
+                saw_usage_after_activity = True
                 if text_buf:
                     saw_usage_after_text = True
                 return out
@@ -906,6 +1052,7 @@ class AntigravityAcpTransport:
             if update_type in {"session_info_update", "available_commands_update", "current_mode_update"}:
                 return out
             if update_type in {"tool_call", "tool_call_update"}:
+                saw_usage_after_activity = False
                 tool_id = str(update.get("toolCallId", "") or "")
                 prev = tool_meta.get(tool_id, {})
                 tool_name = str(update.get("name", "") or prev.get("name", "") or "tool")
@@ -924,6 +1071,8 @@ class AntigravityAcpTransport:
                     if narration is not None:
                         out.append(narration)
                     started_tools.add(tool_id)
+                    if tool_id:
+                        open_tools.add(tool_id)
                     out.append(
                         AgentEvent(
                             AgentEventType.TOOL_STARTED,
@@ -937,6 +1086,7 @@ class AntigravityAcpTransport:
                         )
                     )
                 elif status == "completed":
+                    open_tools.discard(tool_id)
                     out.append(
                         AgentEvent(
                             AgentEventType.TOOL_COMPLETED,
@@ -949,6 +1099,7 @@ class AntigravityAcpTransport:
                         )
                     )
                 elif status in {"failed", "error", "cancelled", "rejected"}:
+                    open_tools.discard(tool_id)
                     out.append(
                         AgentEvent(
                             AgentEventType.TOOL_FAILED,
@@ -966,15 +1117,49 @@ class AntigravityAcpTransport:
                 self._log_unhandled(update_type)
             return out
 
+        def _build_final_text() -> str:
+            raw_final = "".join(text_buf)
+            text_buf.clear()
+            final_text = _clean_antigravity_text(raw_final).strip()
+            if not final_text and _ANTIGRAVITY_GOAL_MARKER_RE.search(raw_final):
+                # Final /goal iteration emitted only a control marker
+                # (e.g. <!-- GOAL_COMPLETE -->): preserve the last full
+                # narration as the reliable final bubble instead of
+                # leaving only a 600-char progress card or EMPTY_TURN_NOTICE.
+                if last_flushed_narration:
+                    final_text = last_flushed_narration
+                elif "GOAL_CANCELLED" in raw_final:
+                    final_text = "已取消 /goal。"
+                else:
+                    final_text = "✅ /goal 已完成。"
+            return final_text
+
+        self._active_streams.add(handle.handle_id)
         get_task: asyncio.Task[Any] | None = None
+        wakeup_task: asyncio.Task[Any] | None = None
         try:
             while True:
+                if handle.handle_id not in self._handles:
+                    return
                 if get_task is None:
                     get_task = asyncio.create_task(queue.get())
-                wait_timeout = None
+                if wakeup_task is None:
+                    wakeup_task = asyncio.create_task(wakeup.wait())
+                active = self._active_prompts.get(handle.handle_id)
+                submitting = self._submitting_prompts.get(handle.handle_id, 0) > 0
+                wait_set: set[asyncio.Future[Any]] = {get_task, wakeup_task}
+                # Only race against active[1] when no concurrent submit_turn is
+                # mid-stdin.drain(): agy resolves the old RPC immediately on
+                # receiving an overlapping session/prompt, before start_request
+                # returns the new (req_id, future).
+                if active is not None and not submitting:
+                    wait_set.add(active[1])
+
+                wait_timeout: float | None = None
+                ceiling_remaining: float | None = None
                 if self.event_silence_ceiling > 0:
-                    remaining = self.event_silence_ceiling - (time.monotonic() - quiet_since)
-                    if remaining <= 0:
+                    ceiling_remaining = self.event_silence_ceiling - (time.monotonic() - quiet_since)
+                    if ceiling_remaining <= 0:
                         self._clear_pending_permissions(conv_id)
                         yield AgentEvent(
                             AgentEventType.SESSION_ERROR,
@@ -984,20 +1169,87 @@ class AntigravityAcpTransport:
                             },
                         )
                         return
-                    wait_timeout = min(60.0, remaining)
+                    wait_timeout = min(60.0, ceiling_remaining)
+
+                if active is None and not submitting and not open_tools and not _has_pending_permissions():
+                    # Unsolicited background wakeup (e.g. IsDaemon schedule cron):
+                    # settle once quiet for the grace window after model activity.
+                    grace = (
+                        self.unsolicited_settle_grace
+                        if saw_usage_after_activity
+                        else self.unsolicited_thinking_grace
+                    )
+                    idle_remaining = grace - (time.monotonic() - quiet_since)
+                    if idle_remaining <= 0:
+                        while not queue.empty():
+                            buffered = queue.get_nowait()
+                            if isinstance(buffered, _AcpStreamFailure):
+                                self._unregister_handle(handle.handle_id)
+                                self._clear_pending_permissions(conv_id)
+                                yield AgentEvent(
+                                    AgentEventType.SESSION_ERROR,
+                                    {"error": str(buffered.error), "conversation_id": conv_id},
+                                )
+                                return
+                            if isinstance(buffered, dict):
+                                for event in _translate_message(buffered):
+                                    emitted_any = True
+                                    yield event
+                        if (
+                            handle.handle_id in self._active_prompts
+                            or self._submitting_prompts.get(handle.handle_id, 0) > 0
+                            or open_tools
+                            or _has_pending_permissions()
+                        ):
+                            continue
+                        final_text = _build_final_text()
+                        if final_text:
+                            yield AgentEvent(
+                                AgentEventType.TURN_DELTA,
+                                {
+                                    "text": final_text,
+                                    "conversation_id": conv_id,
+                                    "model": self._session_models.get(conv_id, ""),
+                                },
+                            )
+                            emitted_any = True
+                        if emitted_any:
+                            usage = _acp_usage_to_walkcode(
+                                None,
+                                self._session_usage_updates.get(conv_id),
+                            )
+                            payload: dict[str, Any] = {
+                                "message": "",
+                                "conversation_id": conv_id,
+                                "stop_reason": "background_wakeup",
+                                "model": self._session_models.get(conv_id, ""),
+                            }
+                            if usage:
+                                payload["usage"] = usage
+                            yield AgentEvent(AgentEventType.TURN_COMPLETED, payload)
+                        return
+                    wait_timeout = (
+                        min(idle_remaining, wait_timeout)
+                        if wait_timeout is not None
+                        else idle_remaining
+                    )
+
                 done, _pending = await asyncio.wait(
-                    {get_task, prompt_future},
+                    wait_set,
                     timeout=wait_timeout,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
                     continue
+                if wakeup_task in done:
+                    wakeup.clear()
+                    wakeup_task = None
                 if get_task in done:
                     item = get_task.result()
                     get_task = None
                     quiet_since = time.monotonic()
                     if isinstance(item, _AcpStreamFailure):
-                        self._handles.pop(handle.handle_id, None)
+                        self._unregister_handle(handle.handle_id)
                         self._clear_pending_permissions(conv_id)
                         yield AgentEvent(
                             AgentEventType.SESSION_ERROR,
@@ -1009,8 +1261,22 @@ class AntigravityAcpTransport:
                         return
                     if isinstance(item, dict):
                         for event in _translate_message(item):
+                            emitted_any = True
                             yield event
-                if prompt_future in done:
+                if active is not None and active[1] in done:
+                    if self._submitting_prompts.get(handle.handle_id, 0) > 0:
+                        # A concurrent submit_turn is in flight; wait for wakeup
+                        # to see whether it superseded active[0].
+                        continue
+                    latest = self._active_prompts.get(handle.handle_id)
+                    if latest is None:
+                        return
+                    if latest[0] != active[0]:
+                        # Mid-turn follow-up superseded active[0]: agy resolves
+                        # the old RPC with an empty end_turn and transfers
+                        # completion to latest[0]. Stay on the stream!
+                        _consume_superseded_future(active[1])
+                        continue
                     # Drain any notifications already buffered ahead of the prompt response.
                     while not queue.empty():
                         buffered = queue.get_nowait()
@@ -1018,14 +1284,25 @@ class AntigravityAcpTransport:
                             break
                         if isinstance(buffered, dict):
                             for event in _translate_message(buffered):
+                                emitted_any = True
                                 yield event
+                    # Re-check after any yields during queue drain: a follow-up
+                    # submit_turn may have arrived while suspended in yield.
+                    if self._submitting_prompts.get(handle.handle_id, 0) > 0:
+                        continue
+                    latest = self._active_prompts.get(handle.handle_id)
+                    if latest is not None and latest[0] != active[0]:
+                        _consume_superseded_future(active[1])
+                        continue
                     try:
-                        response = prompt_future.result()
+                        response = active[1].result()
                         result = self.client._unwrap_response(response, method="session/prompt")
                     except Exception as exc:  # noqa: BLE001
                         is_alive = getattr(self.client, "is_alive", None)
                         if callable(is_alive) and not is_alive():
-                            self._handles.pop(handle.handle_id, None)
+                            self._unregister_handle(handle.handle_id)
+                        if self._active_prompts.get(handle.handle_id) == active:
+                            self._active_prompts.pop(handle.handle_id, None)
                         self._clear_pending_permissions(conv_id)
                         yield AgentEvent(
                             AgentEventType.SESSION_ERROR,
@@ -1035,20 +1312,9 @@ class AntigravityAcpTransport:
                             },
                         )
                         return
-                    raw_final = "".join(text_buf)
-                    text_buf.clear()
-                    final_text = _clean_antigravity_text(raw_final).strip()
-                    if not final_text and _ANTIGRAVITY_GOAL_MARKER_RE.search(raw_final):
-                        # Final /goal iteration emitted only a control marker
-                        # (e.g. <!-- GOAL_COMPLETE -->): preserve the last full
-                        # narration as the reliable final bubble instead of
-                        # leaving only a 600-char progress card or EMPTY_TURN_NOTICE.
-                        if last_flushed_narration:
-                            final_text = last_flushed_narration
-                        elif "GOAL_CANCELLED" in raw_final:
-                            final_text = "已取消 /goal。"
-                        else:
-                            final_text = "✅ /goal 已完成。"
+                    final_text = _build_final_text()
+                    if self._active_prompts.get(handle.handle_id) == active:
+                        self._active_prompts.pop(handle.handle_id, None)
                     if final_text:
                         yield AgentEvent(
                             AgentEventType.TURN_DELTA,
@@ -1062,7 +1328,7 @@ class AntigravityAcpTransport:
                         result.get("usage") if isinstance(result.get("usage"), dict) else None,
                         self._session_usage_updates.get(conv_id),
                     )
-                    payload: dict[str, Any] = {
+                    payload = {
                         "message": "",
                         "conversation_id": conv_id,
                         "stop_reason": str(result.get("stopReason", "") or "end_turn"),
@@ -1073,13 +1339,12 @@ class AntigravityAcpTransport:
                     yield AgentEvent(AgentEventType.TURN_COMPLETED, payload)
                     return
         finally:
-            if get_task is not None and not get_task.done():
-                get_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await get_task
-            current = self._active_prompts.get(handle.handle_id)
-            if current is not None and current[0] == req_id:
-                self._active_prompts.pop(handle.handle_id, None)
+            self._active_streams.discard(handle.handle_id)
+            for task in (get_task, wakeup_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
 
     def _register_permission_request(
         self,
@@ -1237,9 +1502,13 @@ class AntigravityAcpTransport:
         ]
 
     async def shutdown(self, handle: TransportHandle, mode: str) -> ControlResult:
-        conv_id = self._handles.pop(handle.handle_id, "")
-        self._handle_cwds.pop(handle.handle_id, None)
+        conv_id = self._unregister_handle(handle.handle_id)
         active = self._active_prompts.pop(handle.handle_id, None)
+        if active is not None:
+            active[1].add_done_callback(_consume_superseded_future)
+        self._submitting_prompts.pop(handle.handle_id, None)
+        self._signal_prompt_wakeup(handle.handle_id)
+        self._prompt_wakeups.pop(handle.handle_id, None)
         if conv_id and self.client is not None:
             for rid, entry in list(self._pending_permissions.items()):
                 if entry.get("session_id") == conv_id:
@@ -1261,8 +1530,15 @@ class AntigravityAcpTransport:
 
     async def restart_backend(self) -> None:
         self._handles.clear()
+        self._conv_to_handle.clear()
         self._handle_cwds.clear()
+        for _req_id, fut in self._active_prompts.values():
+            fut.add_done_callback(_consume_superseded_future)
         self._active_prompts.clear()
+        self._submitting_prompts.clear()
+        for evt in self._prompt_wakeups.values():
+            evt.set()
+        self._prompt_wakeups.clear()
         self._pending_permissions.clear()
         if self.client is not None:
             restart = getattr(self.client, "restart", None)

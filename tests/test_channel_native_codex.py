@@ -1016,6 +1016,94 @@ class CodexAppServerTransportTests(unittest.TestCase):
 
         self.assertEqual(transport._active_turns.get("thread-1"), "turn-2")
 
+    def test_mid_turn_followup_turn_preserves_first_turn_deltas_and_drains_second_turn(self):
+        # Submitting turn-2 while turn-1 is still draining must neither drop
+        # turn-1's remaining deltas nor orphan turn-2 after turn-1 completes.
+        class _OverlappingCodexClient(_FakeCodexClient):
+            def __init__(self):
+                super().__init__()
+                self.turns = 0
+                self.batch_gate = asyncio.Event()
+                self.batch_index = 0
+
+            async def request(self, method, params):
+                if method == "turn/start":
+                    self.turns += 1
+                    return {"turn": {"id": f"turn-{self.turns}"}}
+                return await super().request(method, params)
+
+            async def events(self, thread_id):
+                self.batch_index += 1
+                if self.batch_index == 1:
+                    await self.batch_gate.wait()
+                    return [
+                        {
+                            "method": "item/agentMessage/delta",
+                            "params": {"threadId": thread_id, "turnId": "turn-1", "delta": "first-tail"},
+                        },
+                        {
+                            "method": "turn/completed",
+                            "params": {"threadId": thread_id, "turn": {"id": "turn-1"}},
+                        },
+                    ]
+                if self.batch_index == 2:
+                    return [
+                        {
+                            "method": "item/agentMessage/delta",
+                            "params": {"threadId": thread_id, "turnId": "turn-2", "delta": "second-reply"},
+                        },
+                        {
+                            "method": "turn/completed",
+                            "params": {"threadId": thread_id, "turn": {"id": "turn-2"}},
+                        },
+                    ]
+                return []
+
+        async def scenario():
+            client = _OverlappingCodexClient()
+            transport = CodexAppServerTransport(client=client, event_silence_ceiling=0)
+            channel = FakeChannelAdapter(
+                "lark",
+                ChannelCapabilities(editable_message=True, private_callback_ack=True, attachment_download=True),
+            )
+            orch = Orchestrator(
+                sessions=SessionRegistry(),
+                interactions=InteractionStore(),
+                outbox=DurableOutbox(),
+                channels={"lark": channel},
+                transports={"codex_app_server": transport},
+                authz=AuthorizationStore(),
+                defer_event_drain=True,
+            )
+            binding = ChannelBinding("lark", "bot", "oc_chat", "omt_codex_overlap", "om_root")
+            owner = ActorRef("lark", "ou_owner", "Owner")
+            session = await orch.start_session(binding, "codex_app_server", "/tmp/project", owner)
+
+            res1 = await orch.submit_user_input(
+                session.session_id, TurnInput(text="first"), actor=owner, generation=session.generation
+            )
+            self.assertTrue(res1.accepted)
+            await asyncio.sleep(0.01)
+
+            # Submit second turn while first turn is still blocked in client.events().
+            res2 = await orch.submit_user_input(
+                session.session_id, TurnInput(text="second"), actor=owner, generation=session.generation
+            )
+            self.assertTrue(res2.accepted)
+            client.batch_gate.set()
+
+            for _ in range(50):
+                if session.lifecycle_state == "IDLE" and not orch._handle_event_drains:
+                    break
+                await asyncio.sleep(0.01)
+            return channel.rendered_text(), session.lifecycle_state
+
+        rendered, state = asyncio.run(scenario())
+        self.assertIn("first-tail", rendered)
+        self.assertIn("second-reply", rendered)
+        self.assertNotIn("没有返回任何内容", rendered)
+        self.assertEqual(state, "IDLE")
+
     def test_legacy_event_msg_of_another_turn_does_not_end_our_drain(self):
         # deep-review v0.14.28 r2 (consistency): the event_msg shape keeps its
         # turn id in payload.turn_id; a foreign task_complete there must not be
