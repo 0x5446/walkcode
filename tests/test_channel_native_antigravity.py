@@ -1117,6 +1117,123 @@ class AntigravityTransportTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.08)
         self.assertNotIn("没有返回任何内容", channel.rendered_text())
 
+    async def test_reply_flushes_as_delta_while_background_task_holds_prompt_open(self) -> None:
+        """When a non-daemon background task (e.g. gh auth login or timer) keeps
+        session/prompt open after the model replies + emits usage_update, the reply
+        must flush as a TURN_DELTA bubble after background_text_flush_grace instead
+        of being held in text_buf until prompt_future resolves.
+        """
+        client = _FakeAcpClient()
+        prompt_fut_holder: list[asyncio.Future] = []
+
+        def _hold_open(req_id, params, fut, cli):
+            prompt_fut_holder.append(fut)
+            sid = params["sessionId"]
+            q = cli.queue_for(sid)
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-bg-login",
+                            "name": "run_command",
+                            "status": "in_progress",
+                            "title": "gh auth login",
+                        },
+                    },
+                }
+            )
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "请打开链接并输入授权码 ABCD-1234"},
+                        },
+                    },
+                }
+            )
+            q.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "usage_update", "used": 1200, "size": 1048576},
+                    },
+                }
+            )
+
+        client.prompt_handler = _hold_open
+        transport = AntigravityAcpTransport(client=client, background_text_flush_grace=0.05)
+        handle = await transport.launch(LaunchSpec(cwd="/tmp/repo", session_id="sess-bg-flush"))
+        await transport.submit_turn(handle, TurnInput(text="login gh"), "idem-bg-flush")
+
+        collected = []
+
+        async def _consume():
+            async for ev in await transport.events(handle):
+                collected.append(ev)
+
+        drain_task = asyncio.create_task(_consume())
+        # Even while prompt_future is STILL unresolved, the reply must arrive as TURN_DELTA!
+        for _ in range(40):
+            if any(e.type == AgentEventType.TURN_DELTA for e in collected):
+                break
+            await asyncio.sleep(0.01)
+
+        self.assertFalse(prompt_fut_holder[0].done())
+        self.assertFalse(drain_task.done())
+        deltas = [e for e in collected if e.type == AgentEventType.TURN_DELTA]
+        self.assertEqual(len(deltas), 1)
+        self.assertEqual(deltas[0].payload["text"], "请打开链接并输入授权码 ABCD-1234")
+
+        # Later the background task completes and the model emits its follow-up answer.
+        sid = handle.ref["conversation_id"]
+        client.push_session_message(
+            sid,
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-bg-login",
+                        "name": "run_command",
+                        "status": "completed",
+                        "title": "gh auth login",
+                    },
+                },
+            },
+        )
+        client.push_session_message(
+            sid,
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "授权已完成！"},
+                    },
+                },
+            },
+        )
+        prompt_fut_holder[0].set_result({"jsonrpc": "2.0", "result": {"stopReason": "end_turn"}})
+        await asyncio.wait_for(drain_task, timeout=2.0)
+
+        all_deltas = [e.payload["text"] for e in collected if e.type == AgentEventType.TURN_DELTA]
+        self.assertEqual(all_deltas, ["请打开链接并输入授权码 ABCD-1234", "授权已完成！"])
+        self.assertEqual(collected[-1].type, AgentEventType.TURN_COMPLETED)
+
     async def test_goal_marker_only_final_iteration_preserves_full_narration_as_final_delta(self) -> None:
         client = _FakeAcpClient()
         transport = AntigravityAcpTransport(client=client)

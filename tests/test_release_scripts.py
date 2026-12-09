@@ -197,7 +197,7 @@ class _ScriptGateBase(unittest.TestCase):
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
         })
 
-        self._git("init", "--bare", str(self.origin), cwd=self.tmp)
+        self._git("-c", "init.defaultBranch=main", "init", "--bare", str(self.origin), cwd=self.tmp)
         self._git("-c", "init.defaultBranch=main", "init", str(self.work), cwd=self.tmp)
         self._git("checkout", "-B", "main", cwd=self.work)
         self._set_version("0.10.0")

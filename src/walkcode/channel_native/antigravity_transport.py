@@ -585,6 +585,7 @@ class AntigravityAcpTransport:
         event_silence_ceiling: float = 3600.0,
         unsolicited_settle_grace: float = 2.0,
         unsolicited_thinking_grace: float = 15.0,
+        background_text_flush_grace: float = 1.5,
     ):
         self.cli_path = resolve_antigravity_cli_path(cli_path) if client is None else (cli_path or "agy")
         self.mode = str(mode or "").strip()
@@ -598,6 +599,7 @@ class AntigravityAcpTransport:
         self.event_silence_ceiling = float(event_silence_ceiling)
         self.unsolicited_settle_grace = float(unsolicited_settle_grace)
         self.unsolicited_thinking_grace = float(unsolicited_thinking_grace)
+        self.background_text_flush_grace = float(background_text_flush_grace)
         if client is not None:
             self.client = client
         elif self.cli_path:
@@ -1232,6 +1234,39 @@ class AntigravityAcpTransport:
                         min(idle_remaining, wait_timeout)
                         if wait_timeout is not None
                         else idle_remaining
+                    )
+                elif (
+                    active is not None
+                    and not submitting
+                    and saw_usage_after_text
+                    and text_buf
+                    and self.background_text_flush_grace >= 0
+                    and not _ANTIGRAVITY_GOAL_MARKER_RE.search("".join(text_buf))
+                ):
+                    # While a non-daemon background task (e.g. interactive login
+                    # command, schedule timer, subagent) keeps session/prompt open,
+                    # agy emits the model's reply + usage_update and then stays
+                    # quiet waiting for the task. Flush text_buf as a real bubble
+                    # instead of hoarding it until prompt_future eventually resolves.
+                    flush_remaining = self.background_text_flush_grace - (time.monotonic() - quiet_since)
+                    if flush_remaining <= 0:
+                        saw_usage_after_text = False
+                        flushed_text = _build_final_text()
+                        if flushed_text:
+                            emitted_any = True
+                            yield AgentEvent(
+                                AgentEventType.TURN_DELTA,
+                                {
+                                    "text": flushed_text,
+                                    "conversation_id": conv_id,
+                                    "model": self._session_models.get(conv_id, ""),
+                                },
+                            )
+                        continue
+                    wait_timeout = (
+                        min(flush_remaining, wait_timeout)
+                        if wait_timeout is not None
+                        else flush_remaining
                     )
 
                 done, _pending = await asyncio.wait(
