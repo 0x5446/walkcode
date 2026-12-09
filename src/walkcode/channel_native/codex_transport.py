@@ -1087,6 +1087,10 @@ class CodexAppServerTransport:
                 ceiling_seconds=self.event_silence_ceiling,
                 parked_on_human=parked_on_human,
             )
+            # Clear pending turn tracking so Orchestrator's runner() genuinely
+            # stops listening instead of immediately re-entering and looping.
+            self._active_turns.pop(thread_id, None)
+            self._queued_turns.pop(thread_id, None)
             if parked_on_human:
                 # Waiting on a person, not on a stalled agent. Say so, and do
                 # NOT synthesize a completion: the turn is genuinely unfinished

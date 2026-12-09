@@ -755,18 +755,29 @@ class Orchestrator:
             session = self.sessions.get(session_id)
             try:
                 has_pending = getattr(transport, "has_pending_turn", None)
+
+                def _has_more_work() -> bool:
+                    return (
+                        callable(has_pending)
+                        and session.status != "stopped"
+                        and session.lifecycle_state != "ERROR_RECOVERABLE"
+                        and session.transport_kind == transport.kind
+                        and str(session.transport_ref.get("handle_id", "")) == handle.handle_id
+                        and bool(has_pending(handle))
+                    )
+
                 while True:
                     await self._drain_events(session, transport, handle)
+                    if _has_more_work():
+                        if session.lifecycle_state == "IDLE":
+                            session.lifecycle_state = "ACTIVE"
+                        continue
                     await self.refresh_session_status_card(session)
-                    if (
-                        not callable(has_pending)
-                        or session.status == "stopped"
-                        or str(session.transport_ref.get("handle_id", "")) != handle.handle_id
-                        or not has_pending(handle)
-                    ):
-                        break
-                    if session.lifecycle_state == "IDLE":
-                        session.lifecycle_state = "ACTIVE"
+                    if _has_more_work():
+                        if session.lifecycle_state == "IDLE":
+                            session.lifecycle_state = "ACTIVE"
+                        continue
+                    break
             except Exception as exc:
                 if (
                     session.status == "stopped"
