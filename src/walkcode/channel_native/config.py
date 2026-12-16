@@ -545,6 +545,25 @@ def _lark_config_from_env(source: Any) -> ChannelEndpointConfig:
         e2e_chat_id = str(source.get("WALKCODE_E2E_LARK_CHAT_ID", "") or "").strip()
         if e2e_chat_id:
             allowed_chat_ids = (e2e_chat_id,)
+    alert_chat_id = str(source.get("LARK_UNAUTHORIZED_ALERT_CHAT_ID", "") or "").strip()
+    alert_cooldown_raw = str(
+        source.get("LARK_UNAUTHORIZED_ALERT_COOLDOWN_SECONDS", "") or ""
+    ).strip()
+    alert_cooldown_seconds = 300.0
+    if alert_cooldown_raw:
+        try:
+            parsed_cooldown = float(alert_cooldown_raw)
+        except ValueError:
+            raise ChannelConfigError(
+                "invalid LARK_UNAUTHORIZED_ALERT_COOLDOWN_SECONDS: "
+                f"{alert_cooldown_raw}; must be a non-negative number"
+            )
+        if not math.isfinite(parsed_cooldown) or parsed_cooldown < 0:
+            raise ChannelConfigError(
+                "invalid LARK_UNAUTHORIZED_ALERT_COOLDOWN_SECONDS: "
+                f"{alert_cooldown_raw}; must be a finite non-negative number"
+            )
+        alert_cooldown_seconds = parsed_cooldown
     return ChannelEndpointConfig(
         kind="lark",
         credentials={"app_id": app_id, "app_secret": app_secret},
@@ -555,6 +574,8 @@ def _lark_config_from_env(source: Any) -> ChannelEndpointConfig:
             "allowed_chat_ids": allowed_chat_ids,
             "allowed_sender_ids": tuple(_split_csv(source.get("LARK_ALLOWED_OPEN_IDS", ""))),
             "tui_chat_id": str(source.get("WALKCODE_LARK_TUI_CHAT_ID", "") or "").strip(),
+            "unauthorized_alert_chat_id": alert_chat_id,
+            "unauthorized_alert_cooldown_seconds": alert_cooldown_seconds,
         },
     )
 

@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ import tomllib
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -143,6 +145,13 @@ from .channel_native.tui_hooks import _codex_token_count_usage, _infer_process_r
 
 
 CLAUDE_GATE_DRAIN_INTERVAL_SECONDS = 1.0
+UNAUTHORIZED_ALERT_COOLDOWN_SECONDS = 300.0
+UNAUTHORIZED_ALERT_CACHE_LIMIT = 1024
+_UNAUTHORIZED_REASON_LABELS = {
+    "chat_not_allowed": "会话不在白名单",
+    "sender_not_allowed": "发送者不在白名单",
+    "chat_and_sender_not_allowed": "会话和发送者均不在白名单",
+}
 # Failed edits of a settled gate card (about one pass a second) before giving
 # up on it. Waiting for the card's delivery does not count.
 CLAUDE_GATE_RETIRE_MAX_TRIES = 120
@@ -651,6 +660,9 @@ class ChannelNativeRuntime:
         # across debounce->posted so deferred PreInvocation(inv>0) replays compare
         # capture-time vs capture-time instead of capture-time vs drain-time.
         self._tui_waiting_tool_captured_at: dict[tuple[str, str], float] = {}
+        # Per-sender last-alert timestamp for unauthorized-inbound alerts
+        # (rate-limits alerts to the operator chat without suppressing logs).
+        self._unauthorized_alert_last_sent: dict[str, float] = {}
         gate_transport = self._claude_gate_transport()
         if gate_transport is not None:
             gate_transport.on_gate_decision = self._record_gate_decision
@@ -1296,6 +1308,105 @@ class ChannelNativeRuntime:
             return True
         return str(sender_id) in allowed
 
+    def _unauthorized_alert_chat_id(self) -> str:
+        return str(
+            self.config.channel.options.get("unauthorized_alert_chat_id", "") or ""
+        ).strip()
+
+    def _unauthorized_alert_cooldown_seconds(self) -> float:
+        raw = self.config.channel.options.get(
+            "unauthorized_alert_cooldown_seconds",
+            UNAUTHORIZED_ALERT_COOLDOWN_SECONDS,
+        )
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return UNAUTHORIZED_ALERT_COOLDOWN_SECONDS
+        return value if math.isfinite(value) and value >= 0 else UNAUTHORIZED_ALERT_COOLDOWN_SECONDS
+
+    @staticmethod
+    def _format_local_timestamp(ts: float) -> str:
+        return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+    async def _handle_unauthorized_inbound(
+        self,
+        channel: ChannelAdapter,
+        inbound,
+        *,
+        reason: str,
+    ) -> None:
+        now_ts = float(self._now())
+        timestamp = self._format_local_timestamp(now_ts)
+        sender_id = str(getattr(inbound, "sender_id", "") or "").strip()
+        chat_id = str(getattr(inbound, "chat_id", "") or "").strip()
+        is_callback = getattr(inbound, "callback", None) is not None
+        _log_degrade(
+            "unauthorized_inbound_rejected",
+            channel=inbound.channel_kind,
+            sender_id=sender_id or "-",
+            chat_id=chat_id or "-",
+            at=timestamp,
+            reason=reason,
+            is_callback=is_callback,
+            event_id=getattr(inbound, "event_id", "") or "-",
+        )
+        alert_chat_id = self._unauthorized_alert_chat_id()
+        if not alert_chat_id:
+            return
+        cooldown = self._unauthorized_alert_cooldown_seconds()
+        rate_key = sender_id or f"chat:{chat_id or 'unknown'}"
+        last_sent = self._unauthorized_alert_last_sent.get(rate_key)
+        if last_sent is not None and cooldown > 0 and (now_ts - last_sent) < cooldown:
+            return
+        reason_label = _UNAUTHORIZED_REASON_LABELS.get(reason, reason)
+        instance = (
+            f"{self.config.profile}/{self.config.agent}"
+            if self.config.profile
+            else self.config.agent
+        )
+        lines = [
+            f"⚠️ 未授权访问已拦截（{instance}）",
+            f"• 发送者 open_id：{sender_id or '(未知)'}",
+            f"• 来源 chat_id：{chat_id or '(未知)'}",
+            f"• 时间：{timestamp}",
+            f"• 拒绝原因：{reason_label}（{reason}）",
+        ]
+        if is_callback:
+            lines.append("• 事件类型：卡片回调")
+        alert_binding = ChannelBinding(
+            channel_kind=inbound.channel_kind,
+            account_id=inbound.account_id,
+            chat_id=alert_chat_id,
+            thread_id="",
+            root_message_id="",
+        )
+        try:
+            await channel.send_view(
+                alert_binding,
+                {"type": "text", "text": "\n".join(lines)},
+            )
+        except Exception as exc:
+            _log_degrade(
+                "unauthorized_alert_send_failed",
+                channel=inbound.channel_kind,
+                alert_chat_id=alert_chat_id,
+                sender_id=sender_id or "-",
+                chat_id=chat_id or "-",
+                reason=reason,
+                error=exc,
+            )
+            return
+        if (
+            rate_key not in self._unauthorized_alert_last_sent
+            and len(self._unauthorized_alert_last_sent) >= UNAUTHORIZED_ALERT_CACHE_LIMIT
+        ):
+            oldest_key = min(
+                self._unauthorized_alert_last_sent,
+                key=self._unauthorized_alert_last_sent.__getitem__,
+            )
+            self._unauthorized_alert_last_sent.pop(oldest_key, None)
+        self._unauthorized_alert_last_sent[rate_key] = now_ts
+
     async def _maybe_seed_thread_context(self, channel, inbound):
         """Prepend an existing topic's discussion when the bot is first @-ed in.
 
@@ -1351,6 +1462,12 @@ class ChannelNativeRuntime:
         channel = self._ingress_channel()
         inbound = channel.parse_event(payload)
         if not self._chat_allowed(inbound.chat_id, is_callback=inbound.callback is not None):
+            reason = (
+                "chat_not_allowed"
+                if inbound.callback is not None or self._sender_allowed(inbound.sender_id)
+                else "chat_and_sender_not_allowed"
+            )
+            await self._handle_unauthorized_inbound(channel, inbound, reason=reason)
             return SubmitResult(False, BlockedReason.UNAUTHORIZED)
         # Channels re-push un-acked events with the same event_id (e.g. when
         # the connection dies before the ack goes out). The orchestrator's
@@ -1380,6 +1497,11 @@ class ChannelNativeRuntime:
             return SubmitResult(False, BlockedReason.DUPLICATE_INBOUND)
         if inbound.callback is None:
             if not self._sender_allowed(inbound.sender_id):
+                await self._handle_unauthorized_inbound(
+                    channel,
+                    inbound,
+                    reason="sender_not_allowed",
+                )
                 return SubmitResult(False, BlockedReason.UNAUTHORIZED)
             # After the authz gates on purpose: expanding costs an API call,
             # and an unauthorized sender must not be able to spend it.
