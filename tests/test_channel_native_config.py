@@ -419,3 +419,41 @@ class ClaudePermissionModeTests(unittest.TestCase):
             }
         )
         self.assertNotIn("permission_mode", cfg.agent_options["claude"])
+
+
+class LarkUnauthorizedAlertConfigTests(unittest.TestCase):
+    def _base_env(self):
+        return {
+            "WALKCODE_CHANNEL": "lark",
+            "LARK_APP_ID": "cli_x",
+            "LARK_APP_SECRET": "s",
+            "WALKCODE_AGENT": "claude",
+        }
+
+    def test_unauthorized_alert_defaults(self):
+        cfg = ChannelNativeConfig.from_env(self._base_env())
+        self.assertEqual(cfg.channel.options["unauthorized_alert_chat_id"], "")
+        self.assertEqual(cfg.channel.options["unauthorized_alert_cooldown_seconds"], 300.0)
+
+    def test_unauthorized_alert_custom_chat_and_cooldown(self):
+        cfg = ChannelNativeConfig.from_env(
+            {
+                **self._base_env(),
+                "LARK_UNAUTHORIZED_ALERT_CHAT_ID": " oc_alert ",
+                "LARK_UNAUTHORIZED_ALERT_COOLDOWN_SECONDS": "60",
+            }
+        )
+        self.assertEqual(cfg.channel.options["unauthorized_alert_chat_id"], "oc_alert")
+        self.assertEqual(cfg.channel.options["unauthorized_alert_cooldown_seconds"], 60.0)
+
+    def test_unauthorized_alert_rejects_invalid_cooldown(self):
+        for bad in ("abc", "-1", "nan", "inf"):
+            with self.assertRaisesRegex(
+                ChannelConfigError, "invalid LARK_UNAUTHORIZED_ALERT_COOLDOWN_SECONDS"
+            ):
+                ChannelNativeConfig.from_env(
+                    {
+                        **self._base_env(),
+                        "LARK_UNAUTHORIZED_ALERT_COOLDOWN_SECONDS": bad,
+                    }
+                )

@@ -384,6 +384,57 @@ class LarkChannelAdapter:
             lines.append(f"[另有 {dropped} 条消息超出上限未展开]")
         return "\n".join(lines)
 
+    @classmethod
+    def extract_thread_title(
+        cls,
+        items: list[dict[str, Any]],
+        *,
+        root_message_id: str = "",
+        skip_message_id: str = "",
+    ) -> str:
+        """Return a clean first line from the topic root (or earliest non-empty message).
+
+        Unlike ``render_message_log``, this keeps original line breaks and omits
+        speaker ids (``cli_...`` / ``ou_...``) so joining an existing topic gives
+        the status card a readable subject instead of leaking the injected prompt
+        header.
+        """
+        root_id = str(root_message_id or "").strip()
+        ordered = list(items)
+        if root_id:
+            root_items = [
+                item
+                for item in ordered
+                if isinstance(item, dict) and str(item.get("message_id", "") or "") == root_id
+            ]
+            other_items = [
+                item
+                for item in ordered
+                if not (isinstance(item, dict) and str(item.get("message_id", "") or "") == root_id)
+            ]
+            ordered = root_items + other_items
+        for item in ordered:
+            if not isinstance(item, dict) or item.get("deleted"):
+                continue
+            message_id = str(item.get("message_id", "") or "")
+            if skip_message_id and message_id == skip_message_id:
+                continue
+            if str(item.get("msg_type", "") or "") == "merge_forward":
+                continue
+            text = cls._parse_message_text(cls._decode_content(item.get("content", "")))
+            for mention in item.get("mentions") or ():
+                if not isinstance(mention, dict):
+                    continue
+                key = str(mention.get("key", "") or "")
+                name = str(mention.get("name", "") or "").strip()
+                if key and name and key in text:
+                    text = text.replace(key, f"@{name}")
+            for line in str(text or "").splitlines():
+                cleaned = " ".join(line.split())
+                if cleaned:
+                    return cleaned
+        return ""
+
     @staticmethod
     def _decode_content(content: Any) -> Any:
         if not content:
