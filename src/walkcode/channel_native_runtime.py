@@ -58,6 +58,7 @@ from .channel_native import (
     _channel_tui_chat_env,
     _channel_environment_context,
     _codex_message_turn_id,
+    _clean_session_title,
     _codex_tool_event,
     _command_is_external_tui_process,
     _log_degrade,
@@ -1449,7 +1450,23 @@ class ChannelNativeRuntime:
             seeded = f"[话题已有讨论]\n{log}\n\n[本次请求]\n{request}"
         else:
             seeded = f"[话题已有讨论]\n{log}"
-        return replace(inbound, text=seeded)
+        raw = dict(inbound.raw) if isinstance(inbound.raw, dict) else {}
+        thread_title = ""
+        extractor = getattr(channel, "extract_thread_title", None)
+        if callable(extractor):
+            thread_title = _clean_session_title(
+                extractor(
+                    items,
+                    root_message_id=inbound.root_message_id,
+                    skip_message_id=inbound.message_id,
+                )
+            )
+        if not thread_title:
+            thread_title = _clean_session_title(request)
+        # Always stamp the sentinel key whenever text is wrapped so the
+        # orchestrator never falls back to the injected "[话题已有讨论]" prompt.
+        raw["_walkcode_initial_title"] = thread_title
+        return replace(inbound, text=seeded, raw=raw)
 
     def _ingress_channel(self) -> ChannelAdapter:
         kind = self.config.channel.kind
@@ -1671,7 +1688,7 @@ class ChannelNativeRuntime:
         if resolution.session_id or resolution.reason:
             return inbound
         text = str(inbound.text or "").strip()
-        title = text.splitlines()[0][:40] if text else "新任务"
+        title = _clean_session_title(text) or "新任务"
         try:
             card_id = await channel.send_view(
                 ChannelBinding(
