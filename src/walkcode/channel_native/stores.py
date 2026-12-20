@@ -1363,6 +1363,41 @@ class InteractionStore:
         self._interactions[interaction_id] = ctx
         return ctx
 
+    def register_tui_rpc_queue(
+        self,
+        *,
+        session_id: str,
+        generation: int,
+        queue_id: str,
+        preview: str = "",
+        ttl: float = 3600.0,
+    ) -> InteractionContext:
+        interaction_id = f"int-{uuid.uuid4().hex}"
+        now = self._now()
+        ctx = InteractionContext(
+            interaction_id=interaction_id,
+            session_id=session_id,
+            generation=generation,
+            created_at=now,
+            expires_at=now + max(60.0, float(ttl or 3600.0)),
+            tool_name="",
+            tool_input={"queue_id": str(queue_id), "preview": str(preview)},
+            actions=["tui_rpc_escalate", "tui_rpc_cancel"],
+            transport_request_id=str(queue_id),
+            kind="tui_rpc_queue",
+        )
+        self._interactions[interaction_id] = ctx
+        return ctx
+
+    def find(self, interaction_id: str) -> InteractionContext | None:
+        return self._interactions.get(interaction_id)
+
+    def settle_interaction(self, interaction_id: str, *, status: str = "decided") -> None:
+        ctx = self._interactions.get(interaction_id)
+        if ctx is not None and ctx.decision is None:
+            ctx.decision = {"action": str(status or "decided")}
+            ctx.decided_at = self._now()
+
     def settle_tui_waiting(
         self,
         session_id: str,

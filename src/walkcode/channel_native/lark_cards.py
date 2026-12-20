@@ -318,7 +318,11 @@ def _health_card(view: dict[str, Any]) -> dict[str, Any]:
         detail_bits.append(f"**进展**: {escape_lark_md(_inline(str(view['last_progress_event'])))}")
     if detail_bits:
         elements.append({"tag": "markdown", "content": "　".join(detail_bits)})
-    if view.get("readonly"):
+    if view.get("cowrite_mode") == "antigravity_local_rpc":
+        elements.append(
+            _md_div("🔗 双端同步中：可直接回复追加消息（忙时默认排队，`/steer` 可立即插队）。")
+        )
+    elif view.get("readonly"):
         elements.append(_md_div("👀 只读观察中：接管后才能从这里发消息。"))
     reason = str(view.get("reason", "") or "")
     if status in {"error", "stale"} and reason:
@@ -632,6 +636,37 @@ def _model_choice_card(view: dict[str, Any]) -> dict[str, Any]:
     return _card_message("🧠 切换模型", "blue", elements)
 
 
+def _tui_rpc_queued_card(view: dict[str, Any]) -> dict[str, Any]:
+    state = str(view.get("state", "queued") or "queued")
+    preview = _clip(str(view.get("preview", "") or "").strip(), 200)
+    detail = str(view.get("detail", "") or "").strip()
+    meta = {
+        "queued": ("⏳ 已加入排队（终端执行中）", "indigo", "当前终端正在执行本轮任务，本轮结束后将自动发送。"),
+        "escalated": ("⚡ 已立即插队提交", "green", "已以插队模式注入正在运行的终端会话（当前步骤完成后立即生效）。"),
+        "sent": ("✅ 已自动发送至终端", "green", "终端本轮已结束，消息已自动投递。"),
+        "cancelled": ("已取消排队", "grey", "已取消这条排队消息，不会发送到终端。"),
+        "failed": ("⚠️ 排队消息发送失败", "red", "无法送达原终端，请重新发送或使用 /takeover 接管。"),
+    }
+    title, template, default_detail = meta.get(state, ("排队状态", "blue", ""))
+    elements: list[dict[str, Any]] = []
+    if preview:
+        elements.append(_md_div(f"> {escape_lark_md(_inline(preview))}"))
+    body = detail or default_detail
+    if body:
+        elements.append(_md_div(escape_lark_md(body)))
+    if state == "queued":
+        buttons: list[dict[str, Any]] = []
+        for action in view.get("actions", []):
+            if not isinstance(action, dict):
+                continue
+            name = str(action.get("action", "") or "")
+            btn_type = "primary" if name == "tui_rpc_escalate" else "default"
+            buttons.append(_button(action, btn_type=btn_type))
+        if buttons:
+            elements.append(_action_row(buttons))
+    return _card_message(title, template, elements)
+
+
 _CARD_RENDERERS = {
     "permission_prompt": _permission_card,
     "ask_user_question": _ask_user_question_card,
@@ -648,6 +683,7 @@ _CARD_RENDERERS = {
     "tui_conflict_notice": _tui_conflict_notice_card,
     "tui_permission_notice": _tui_permission_notice_card,
     "tui_waiting_takeover": _tui_waiting_takeover_card,
+    "tui_rpc_queued": _tui_rpc_queued_card,
 }
 
 

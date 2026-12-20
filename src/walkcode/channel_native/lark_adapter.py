@@ -277,6 +277,7 @@ class LarkChannelAdapter:
             "takeover_progress",
             "manual_only",
             "model_choice",
+            "tui_rpc_queued",
         }
 
     # A forwarded chat log can carry hundreds of messages; render a bounded

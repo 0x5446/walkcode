@@ -466,6 +466,9 @@ class Orchestrator:
         on_state_changed: Callable[[], None] | None = None,
         handoff_continue: str = "auto",
         now: Callable[[], float] = time.time,
+        external_tui_rpc_submitter: Callable[..., Any] | None = None,
+        external_tui_rpc_callback_handler: Callable[..., Any] | None = None,
+        external_tui_cowrite_enabled: Callable[[Session], bool] | None = None,
     ):
         self.sessions = sessions
         self.interactions = interactions
@@ -486,6 +489,9 @@ class Orchestrator:
         # ADR 0051: "auto" re-drives the agent after a takeover-only handoff
         # that stale-marked pending HITL prompts (see HANDOFF_CONTINUE_PROMPT).
         self.handoff_continue = handoff_continue
+        self.external_tui_rpc_submitter = external_tui_rpc_submitter
+        self.external_tui_rpc_callback_handler = external_tui_rpc_callback_handler
+        self.external_tui_cowrite_enabled = external_tui_cowrite_enabled
         self._background_event_drains: set[asyncio.Task] = set()
         # handle_id -> live drain task: the headless event stream is now
         # session-level (spans turns), so a submit into a handle that already
@@ -566,6 +572,7 @@ class Orchestrator:
         ack_message_id: str = "",
         replay_attempt: int = 0,
         replay_guard: str = "",
+        delivery_strategy_override: str = "",
     ) -> SubmitResult:
         session = self.sessions.get(session_id)
         if self.authz is not None:
@@ -619,6 +626,19 @@ class Orchestrator:
             if validation.reason in {BlockedReason.EXTERNAL_TUI_READONLY, BlockedReason.SESSION_STOPPED} and (
                 _session_is_external_tui_takeover_candidate(session)
             ):
+                if (
+                    validation.reason == BlockedReason.EXTERNAL_TUI_READONLY
+                    and self.external_tui_rpc_submitter is not None
+                ):
+                    rpc_result = await self.external_tui_rpc_submitter(
+                        session,
+                        turn,
+                        actor=actor,
+                        ack_message_id=ack_message_id,
+                        strategy_override=delivery_strategy_override,
+                    )
+                    if rpc_result is not None:
+                        return rpc_result
                 blocked = self.sessions.block_input(
                     session_id,
                     actor=actor,
@@ -1450,6 +1470,16 @@ class Orchestrator:
         else:
             status = "running"
             reason = session.last_progress_event
+        is_readonly = bool(session.writer_owner and session.writer_owner.kind == "external_tui")
+        cowrite_mode = (
+            "antigravity_local_rpc"
+            if (
+                is_readonly
+                and self.external_tui_cowrite_enabled is not None
+                and self.external_tui_cowrite_enabled(session)
+            )
+            else ""
+        )
         view = ViewModelFactory.health_view(
             status=status,
             title=session.cached_title or session.session_id,
@@ -1462,7 +1492,8 @@ class Orchestrator:
             writer_owner=session.writer_owner.kind if session.writer_owner is not None else "",
             last_progress_event=session.last_progress_event,
             last_event_seq=session.last_event_seq,
-            readonly=bool(session.writer_owner and session.writer_owner.kind == "external_tui"),
+            readonly=is_readonly,
+            cowrite_mode=cowrite_mode,
             model=session.model,
             context_used=_estimate_context_tokens(session.last_usage),
             context_limit=_context_window_limit(
@@ -2177,6 +2208,13 @@ class Orchestrator:
                     return SubmitResult(False, authz_result.reason)
             if transport is None or not transport.capabilities().set_model:
                 return SubmitResult(False, BlockedReason.CAPABILITY_DISABLED)
+        elif ctx.kind == "tui_rpc_queue":
+            if self.authz is not None:
+                authz_result = self.authz.can_submit(ctx.session_id, actor)
+                if not authz_result.allowed:
+                    return SubmitResult(False, authz_result.reason)
+            if ctx.generation != session.generation:
+                return SubmitResult(False, BlockedReason.STALE_GENERATION)
         # Lark form cards submit every field in one callback: fold the form
         # values into the pending answers before the submit token is decided.
         form_values = (inbound.callback or {}).get("form")
@@ -2304,6 +2342,16 @@ class Orchestrator:
                 detail=detail,
             )
             return takeover_result
+        if decision.accepted and ctx.kind == "tui_rpc_queue":
+            if self.external_tui_rpc_callback_handler is None:
+                return SubmitResult(False, BlockedReason.CAPABILITY_DISABLED)
+            return await self.external_tui_rpc_callback_handler(
+                session,
+                ctx,
+                decision,
+                actor=actor,
+                inbound=inbound,
+            )
         if decision.accepted and ctx.kind == "tui_waiting_takeover":
             return await self._handle_tui_waiting_takeover_callback(
                 inbound,
