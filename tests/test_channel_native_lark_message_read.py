@@ -569,6 +569,199 @@ class ThreadContextSeedingTests(unittest.TestCase):
 
         self.assertNotIn("listThreadMessages", [method for method, _ in api.calls])
 
+    @staticmethod
+    def _sent_card_titles(api: _ReadingLarkApi) -> list[str]:
+        titles = []
+        for method, payload in api.calls:
+            if method not in {"sendCard", "editCard"}:
+                continue
+            view = payload.get("view") or {}
+            if view.get("type") == "health":
+                titles.append(str(view.get("title", "")))
+        return titles
+
+    def test_status_card_uses_clean_root_first_line_without_leaking_prompt_wrapper(self):
+        root_body = (
+            "🚨 MBP 高危提醒：检测到敏感监控或安全风险\n\n"
+            "结论：需要你尽快确认！检测到高敏感安全/监控变动\n"
+            "时间：12-17 05:02（经公司网络）"
+        )
+        api = _ReadingLarkApi(
+            get_items=[
+                _text_item("om_topic_root", "cli_ab9e83ef1fb8dcc9", root_body, thread_id="omt_1")
+            ],
+            thread_pages=[{"items": [], "has_more": False}],
+        )
+        runtime = self._runtime(api)
+
+        asyncio.run(runtime.process_channel_event(self._reply_payload(text="展开详细")))
+
+        submitted = runtime.transports["claude_headless"].submitted_turns[0].text
+        self.assertIn("[话题已有讨论]", submitted)
+        self.assertIn("[本次请求]\n展开详细", submitted)
+
+        titles = self._sent_card_titles(api)
+        self.assertTrue(titles)
+        self.assertTrue(all(t == "🚨 MBP 高危提醒：检测到敏感监控或安全风险" for t in titles))
+        self.assertNotIn("[话题已有讨论]", titles[0])
+        self.assertNotIn("cli_ab9e83ef1fb8dcc9", titles[0])
+        self.assertNotIn("结论", titles[0])
+        summary = runtime.state.sessions.list_sessions()[0]
+        session = runtime.state.sessions.get(summary.session_id)
+        self.assertEqual(session.cached_title, "🚨 MBP 高危提醒：检测到敏感监控或安全风险")
+
+    def test_status_card_title_clips_long_root_line_to_card_width(self):
+        long_root = "超" * 60 + "\n第二行不应该进入标题"
+        api = _ReadingLarkApi(
+            get_items=[_text_item("om_topic_root", "cli_bot", long_root, thread_id="omt_1")],
+            thread_pages=[{"items": [], "has_more": False}],
+        )
+        runtime = self._runtime(api)
+
+        asyncio.run(runtime.process_channel_event(self._reply_payload(text="展开详细")))
+
+        titles = self._sent_card_titles(api)
+        self.assertEqual(titles[0], "超" * 40)
+
+    def test_extract_thread_title_resolves_mentions_and_handles_special_roots(self):
+        # Mentions in text root are replaced with readable @name.
+        items_mention = [
+            _text_item(
+                "om_topic_root",
+                "ou_alice",
+                "@_user_1 帮我排查构建失败\n详细日志如下",
+                mentions=[{"key": "@_user_1", "id": "ou_bot", "name": "Antigravity"}],
+            )
+        ]
+        self.assertEqual(
+            LarkChannelAdapter.extract_thread_title(
+                items_mention, root_message_id="om_topic_root"
+            ),
+            "@Antigravity 帮我排查构建失败",
+        )
+
+        # Interactive card root uses its card title.
+        items_card = [
+            {
+                "message_id": "om_topic_root",
+                "msg_type": "interactive",
+                "sender_id": "cli_bot",
+                "content": json.dumps({"title": "发布审批通知", "elements": []}, ensure_ascii=False),
+                "deleted": False,
+            }
+        ]
+        self.assertEqual(
+            LarkChannelAdapter.extract_thread_title(items_card, root_message_id="om_topic_root"),
+            "发布审批通知",
+        )
+
+        # Merge-forward container root falls through to its first non-empty child.
+        items_fwd = [
+            _text_item("om_topic_root", "cli_bot", "", msg_type="merge_forward"),
+            _text_item("om_child_1", "ou_a", "方案甲成本太高\n补充细节"),
+        ]
+        self.assertEqual(
+            LarkChannelAdapter.extract_thread_title(items_fwd, root_message_id="om_topic_root"),
+            "方案甲成本太高",
+        )
+
+        # 10+ mentions: @_user_1 must not corrupt @_user_10 (prefix collision).
+        items_many_mentions = [
+            _text_item(
+                "om_topic_root",
+                "ou_alice",
+                "@_user_10 和 @_user_1 一起看下",
+                mentions=[
+                    {"key": "@_user_1", "id": "ou_1", "name": "Alice"},
+                    {"key": "@_user_10", "id": "ou_10", "name": "Bob"},
+                ],
+            )
+        ]
+        self.assertEqual(
+            LarkChannelAdapter.extract_thread_title(
+                items_many_mentions, root_message_id="om_topic_root"
+            ),
+            "@Bob 和 @Alice 一起看下",
+        )
+
+        # JSON null text/title must not turn into literal "None"; deleted root falls through.
+        items_null_and_deleted = [
+            {
+                "message_id": "om_topic_root",
+                "msg_type": "text",
+                "sender_id": "ou_1",
+                "content": json.dumps({"text": None}),
+                "deleted": False,
+            },
+            {
+                "message_id": "om_deleted",
+                "msg_type": "text",
+                "sender_id": "ou_2",
+                "content": json.dumps({"text": "已撤回内容"}),
+                "deleted": True,
+            },
+            {
+                "message_id": "om_post",
+                "msg_type": "post",
+                "sender_id": "ou_3",
+                "content": json.dumps(
+                    {"zh_cn": {"title": "富文本标题", "content": [[{"tag": "text", "text": "正文"}]]}},
+                    ensure_ascii=False,
+                ),
+                "deleted": False,
+            },
+        ]
+        self.assertEqual(
+            LarkChannelAdapter.extract_thread_title(
+                items_null_and_deleted, root_message_id="om_topic_root", skip_message_id="om_skip"
+            ),
+            "富文本标题",
+        )
+
+    def test_status_card_falls_back_to_user_request_when_thread_read_fails(self):
+        api = _ReadingLarkApi(fail_get=True)
+        runtime = self._runtime(api)
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            asyncio.run(runtime.process_channel_event(self._reply_payload(text="展开详细\n多行说明")))
+
+        titles = self._sent_card_titles(api)
+        self.assertEqual(titles[0], "展开详细")
+
+    def test_new_multiline_topic_keeps_first_line_40_char_title_consistent(self):
+        api = _ReadingLarkApi()
+        runtime = self._runtime(api)
+        payload = self._reply_payload(text="  第一行任务标题  \n第二行详细背景\n第三行")
+        payload["event"]["message"]["root_id"] = ""
+
+        asyncio.run(runtime.process_channel_event(payload))
+
+        titles = self._sent_card_titles(api)
+        self.assertTrue(titles)
+        self.assertTrue(all(t == "第一行任务标题" for t in titles))
+        summary = runtime.state.sessions.list_sessions()[0]
+        session = runtime.state.sessions.get(summary.session_id)
+        self.assertEqual(session.cached_title, "第一行任务标题")
+
+    def test_seeded_thread_never_leaks_wrapper_even_when_title_extraction_is_empty(self):
+        api = _ReadingLarkApi(
+            get_items=[_text_item("om_topic_root", "cli_bot", "话题根消息", thread_id="omt_1")],
+            thread_pages=[{"items": [], "has_more": False}],
+        )
+        runtime = self._runtime(api)
+        runtime.channels["lark"].extract_thread_title = lambda *a, **kw: ""
+
+        payload = self._reply_payload(text="")
+        payload["event"]["message"]["message_type"] = "image"
+        payload["event"]["message"]["content"] = json.dumps({"image_key": "img_v3_1"})
+        asyncio.run(runtime.process_channel_event(payload))
+
+        titles = self._sent_card_titles(api)
+        self.assertTrue(titles)
+        for title in titles:
+            self.assertNotIn("[话题已有讨论]", title)
+            self.assertNotIn("cli_bot", title)
+
 
 if __name__ == "__main__":
     unittest.main()

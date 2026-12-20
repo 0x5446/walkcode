@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import tempfile
 import time
 
@@ -384,6 +385,63 @@ class LarkChannelAdapter:
             lines.append(f"[另有 {dropped} 条消息超出上限未展开]")
         return "\n".join(lines)
 
+    @classmethod
+    def extract_thread_title(
+        cls,
+        items: list[dict[str, Any]],
+        *,
+        root_message_id: str = "",
+        skip_message_id: str = "",
+    ) -> str:
+        """Return a clean first line from the topic root (or earliest non-empty message).
+
+        Unlike ``render_message_log``, this keeps original line breaks and omits
+        speaker ids (``cli_...`` / ``ou_...``) so joining an existing topic gives
+        the status card a readable subject instead of leaking the injected prompt
+        header.
+        """
+        root_id = str(root_message_id or "").strip()
+        ordered = list(items)
+        if root_id:
+            root_items = [
+                item
+                for item in ordered
+                if isinstance(item, dict) and str(item.get("message_id", "") or "") == root_id
+            ]
+            other_items = [
+                item
+                for item in ordered
+                if not (isinstance(item, dict) and str(item.get("message_id", "") or "") == root_id)
+            ]
+            ordered = root_items + other_items
+        for item in ordered:
+            if not isinstance(item, dict) or item.get("deleted"):
+                continue
+            message_id = str(item.get("message_id", "") or "")
+            if skip_message_id and message_id == skip_message_id:
+                continue
+            if str(item.get("msg_type", "") or "") == "merge_forward":
+                continue
+            text = cls._parse_message_text(cls._decode_content(item.get("content", "")))
+            mention_map: dict[str, str] = {}
+            for mention in item.get("mentions") or ():
+                if not isinstance(mention, dict):
+                    continue
+                key = str(mention.get("key", "") or "")
+                name = str(mention.get("name", "") or "").strip()
+                if key and name:
+                    mention_map[key] = f"@{name}"
+            if mention_map:
+                pattern = re.compile(
+                    "|".join(re.escape(k) for k in sorted(mention_map, key=len, reverse=True))
+                )
+                text = pattern.sub(lambda m: mention_map[m.group(0)], text)
+            for line in str(text or "").splitlines():
+                cleaned = " ".join(line.split())
+                if cleaned:
+                    return cleaned
+        return ""
+
     @staticmethod
     def _decode_content(content: Any) -> Any:
         if not content:
@@ -399,7 +457,7 @@ class LarkChannelAdapter:
     def _parse_message_text(cls, content: Any) -> str:
         if isinstance(content, dict):
             if "text" in content:
-                return str(content["text"])
+                return str(content["text"] or "")
             if cls._post_bodies(content):
                 # post (rich text): the mobile "image + caption" send. Prose
                 # and image keys live nested inside paragraph segments, not in
@@ -407,7 +465,7 @@ class LarkChannelAdapter:
                 # message dropped as empty.
                 return cls._parse_post_text(content)
             if "title" in content:
-                return str(content["title"])
+                return str(content["title"] or "")
             return ""
         return str(content or "")
 
