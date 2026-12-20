@@ -665,6 +665,59 @@ class ThreadContextSeedingTests(unittest.TestCase):
             "方案甲成本太高",
         )
 
+        # 10+ mentions: @_user_1 must not corrupt @_user_10 (prefix collision).
+        items_many_mentions = [
+            _text_item(
+                "om_topic_root",
+                "ou_alice",
+                "@_user_10 和 @_user_1 一起看下",
+                mentions=[
+                    {"key": "@_user_1", "id": "ou_1", "name": "Alice"},
+                    {"key": "@_user_10", "id": "ou_10", "name": "Bob"},
+                ],
+            )
+        ]
+        self.assertEqual(
+            LarkChannelAdapter.extract_thread_title(
+                items_many_mentions, root_message_id="om_topic_root"
+            ),
+            "@Bob 和 @Alice 一起看下",
+        )
+
+        # JSON null text/title must not turn into literal "None"; deleted root falls through.
+        items_null_and_deleted = [
+            {
+                "message_id": "om_topic_root",
+                "msg_type": "text",
+                "sender_id": "ou_1",
+                "content": json.dumps({"text": None}),
+                "deleted": False,
+            },
+            {
+                "message_id": "om_deleted",
+                "msg_type": "text",
+                "sender_id": "ou_2",
+                "content": json.dumps({"text": "已撤回内容"}),
+                "deleted": True,
+            },
+            {
+                "message_id": "om_post",
+                "msg_type": "post",
+                "sender_id": "ou_3",
+                "content": json.dumps(
+                    {"zh_cn": {"title": "富文本标题", "content": [[{"tag": "text", "text": "正文"}]]}},
+                    ensure_ascii=False,
+                ),
+                "deleted": False,
+            },
+        ]
+        self.assertEqual(
+            LarkChannelAdapter.extract_thread_title(
+                items_null_and_deleted, root_message_id="om_topic_root", skip_message_id="om_skip"
+            ),
+            "富文本标题",
+        )
+
     def test_status_card_falls_back_to_user_request_when_thread_read_fails(self):
         api = _ReadingLarkApi(fail_get=True)
         runtime = self._runtime(api)

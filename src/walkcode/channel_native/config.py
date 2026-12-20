@@ -546,9 +546,8 @@ def _lark_config_from_env(source: Any) -> ChannelEndpointConfig:
         if e2e_chat_id:
             allowed_chat_ids = (e2e_chat_id,)
     alert_chat_id = str(source.get("LARK_UNAUTHORIZED_ALERT_CHAT_ID", "") or "").strip()
-    alert_cooldown_raw = str(
-        source.get("LARK_UNAUTHORIZED_ALERT_COOLDOWN_SECONDS", "") or ""
-    ).strip()
+    raw_cooldown = source.get("LARK_UNAUTHORIZED_ALERT_COOLDOWN_SECONDS")
+    alert_cooldown_raw = "" if raw_cooldown is None else str(raw_cooldown).strip()
     alert_cooldown_seconds = 300.0
     if alert_cooldown_raw:
         try:

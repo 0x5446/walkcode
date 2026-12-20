@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import tempfile
 import time
 
@@ -422,13 +423,19 @@ class LarkChannelAdapter:
             if str(item.get("msg_type", "") or "") == "merge_forward":
                 continue
             text = cls._parse_message_text(cls._decode_content(item.get("content", "")))
+            mention_map: dict[str, str] = {}
             for mention in item.get("mentions") or ():
                 if not isinstance(mention, dict):
                     continue
                 key = str(mention.get("key", "") or "")
                 name = str(mention.get("name", "") or "").strip()
-                if key and name and key in text:
-                    text = text.replace(key, f"@{name}")
+                if key and name:
+                    mention_map[key] = f"@{name}"
+            if mention_map:
+                pattern = re.compile(
+                    "|".join(re.escape(k) for k in sorted(mention_map, key=len, reverse=True))
+                )
+                text = pattern.sub(lambda m: mention_map[m.group(0)], text)
             for line in str(text or "").splitlines():
                 cleaned = " ".join(line.split())
                 if cleaned:
@@ -450,7 +457,7 @@ class LarkChannelAdapter:
     def _parse_message_text(cls, content: Any) -> str:
         if isinstance(content, dict):
             if "text" in content:
-                return str(content["text"])
+                return str(content["text"] or "")
             if cls._post_bodies(content):
                 # post (rich text): the mobile "image + caption" send. Prose
                 # and image keys live nested inside paragraph segments, not in
@@ -458,7 +465,7 @@ class LarkChannelAdapter:
                 # message dropped as empty.
                 return cls._parse_post_text(content)
             if "title" in content:
-                return str(content["title"])
+                return str(content["title"] or "")
             return ""
         return str(content or "")
 

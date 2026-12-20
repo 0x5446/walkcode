@@ -445,6 +445,10 @@ class LarkUnauthorizedAlertConfigTests(unittest.TestCase):
         )
         self.assertEqual(cfg.channel.options["unauthorized_alert_chat_id"], "oc_alert")
         self.assertEqual(cfg.channel.options["unauthorized_alert_cooldown_seconds"], 60.0)
+        cfg_zero = ChannelNativeConfig.from_env(
+            {**self._base_env(), "LARK_UNAUTHORIZED_ALERT_COOLDOWN_SECONDS": 0}
+        )
+        self.assertEqual(cfg_zero.channel.options["unauthorized_alert_cooldown_seconds"], 0.0)
 
     def test_unauthorized_alert_rejects_invalid_cooldown(self):
         for bad in ("abc", "-1", "nan", "inf"):

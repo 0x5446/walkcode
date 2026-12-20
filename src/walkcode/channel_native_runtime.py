@@ -1381,6 +1381,21 @@ class ChannelNativeRuntime:
             thread_id="",
             root_message_id="",
         )
+        # Record cooldown before/regardless of send outcome so a broken alert
+        # chat or exhausted Feishu quota cannot trigger an unbounded storm of
+        # failing API calls inside _ingress_lock. Every rejection is still
+        # logged unconditionally above.
+        if cooldown > 0:
+            if (
+                rate_key not in self._unauthorized_alert_last_sent
+                and len(self._unauthorized_alert_last_sent) >= UNAUTHORIZED_ALERT_CACHE_LIMIT
+            ):
+                oldest_key = min(
+                    self._unauthorized_alert_last_sent,
+                    key=self._unauthorized_alert_last_sent.__getitem__,
+                )
+                self._unauthorized_alert_last_sent.pop(oldest_key, None)
+            self._unauthorized_alert_last_sent[rate_key] = now_ts
         try:
             await channel.send_view(
                 alert_binding,
@@ -1396,17 +1411,6 @@ class ChannelNativeRuntime:
                 reason=reason,
                 error=exc,
             )
-            return
-        if (
-            rate_key not in self._unauthorized_alert_last_sent
-            and len(self._unauthorized_alert_last_sent) >= UNAUTHORIZED_ALERT_CACHE_LIMIT
-        ):
-            oldest_key = min(
-                self._unauthorized_alert_last_sent,
-                key=self._unauthorized_alert_last_sent.__getitem__,
-            )
-            self._unauthorized_alert_last_sent.pop(oldest_key, None)
-        self._unauthorized_alert_last_sent[rate_key] = now_ts
 
     async def _maybe_seed_thread_context(self, channel, inbound):
         """Prepend an existing topic's discussion when the bot is first @-ed in.
