@@ -11,6 +11,7 @@ sync back to the terminal.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import os
 import re
@@ -116,10 +117,30 @@ def _pid_owned_by_current_user(pid: int) -> bool:
     return uid_text.isdigit() and int(uid_text) == current_uid
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse 3xx redirects so x-codeium-csrf-token is never forwarded elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"unexpected redirect ({code})",
+            headers,
+            fp,
+        )
+
+
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def _pids_holding_lock_via_lsof(lock_file: Path) -> set[int]:
     try:
         proc = subprocess.run(
-            ["lsof", "-t", str(lock_file)],
+            ["lsof", "-n", "-P", "-t", "--", str(lock_file)],
             capture_output=True,
             text=True,
             timeout=3.0,
@@ -167,10 +188,9 @@ def find_pids_holding_presence_lock(lock_file: Path) -> set[int]:
     Prefer ``/proc`` on Linux (fast, zero subprocess spawn, already filtered to
     current UID) and fall back to ``lsof -t`` on macOS / non-proc systems.
     """
-    if Path("/proc").is_dir():
-        pids = _pids_holding_lock_via_proc(lock_file)
-        if pids:
-            return pids
+    proc_root = Path("/proc")
+    if proc_root.is_dir() and os.access(proc_root, os.R_OK | os.X_OK):
+        return _pids_holding_lock_via_proc(lock_file)
     pids = _pids_holding_lock_via_lsof(lock_file)
     return {pid for pid in pids if _pid_owned_by_current_user(pid)}
 
@@ -195,10 +215,7 @@ def discover_antigravity_rpc_endpoint(
     if not daemon_dir.is_dir():
         raise AntigravityLocalRpcError("daemon_not_found", "daemon discovery directory missing")
     candidates = list(daemon_dir.glob("cli_*.json"))
-    candidates.sort(
-        key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
-        reverse=True,
-    )
+    candidates.sort(key=_safe_mtime, reverse=True)
     for candidate in candidates:
         try:
             info = json.loads(candidate.read_text(encoding="utf-8"))
@@ -287,13 +304,27 @@ class AntigravityLocalRpcClient:
             method="POST",
         )
         effective_timeout = self.timeout if timeout is None else max(1.0, float(timeout))
-        # Bypass ambient HTTP_PROXY/ALL_PROXY env vars: this endpoint is strictly
-        # local loopback (127.0.0.1) and must never be routed through a proxy.
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        # Bypass ambient HTTP_PROXY/ALL_PROXY env vars and refuse 3xx redirects:
+        # this endpoint is strictly local loopback (127.0.0.1) and the CSRF
+        # token must never be routed through a proxy or redirect target.
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
         try:
             with opener.open(req, timeout=effective_timeout) as resp:
                 raw = resp.read().decode("utf-8", "replace")
-                return json.loads(raw) if raw.strip() else {}
+                if not raw.strip():
+                    return {}
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    raise AntigravityLocalRpcError(
+                        "rpc_invalid_response",
+                        f"{method} expected JSON object, got {type(parsed).__name__}",
+                    )
+                return parsed
+        except AntigravityLocalRpcError:
+            raise
         except urllib.error.HTTPError as exc:
             try:
                 err_body = exc.read().decode("utf-8", "replace")[:240]
@@ -306,7 +337,13 @@ class AntigravityLocalRpcClient:
                 "rpc_http_error",
                 f"{method} HTTP {exc.code}: {err_body}".strip(),
             ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            json.JSONDecodeError,
+        ) as exc:
             detail = f"{type(exc).__name__}: {exc}"
             if endpoint.csrf_token and endpoint.csrf_token in detail:
                 detail = detail.replace(endpoint.csrf_token, "***")

@@ -659,9 +659,10 @@ class ChannelNativeRuntime:
         # capture-time vs capture-time instead of capture-time vs drain-time.
         self._tui_waiting_tool_captured_at: dict[tuple[str, str], float] = {}
         agy_opts = self.config.agent_options.get("antigravity", {})
+        agy_home = agy_opts.get("antigravity_home") or str(_antigravity_settings_path(agy_opts).parent)
         self._antigravity_local_rpc_client: AntigravityLocalRpcClient = (
             antigravity_local_rpc_client
-            or AntigravityLocalRpcClient(home=agy_opts.get("antigravity_home") or None)
+            or AntigravityLocalRpcClient(home=agy_home)
         )
         # Per-session FIFO queues for busy Antigravity TUI co-write messages
         # (Option A: queued locally while agy is RUNNING so the user can escalate
@@ -967,7 +968,13 @@ class ChannelNativeRuntime:
             return False
         if session is None or session.status == "stopped":
             return False
-        if session.lifecycle_state != "EXTERNAL_OBSERVED_READONLY":
+        if session.writer_owner is None or session.writer_owner.kind != "external_tui":
+            return False
+        if session.lifecycle_state not in {
+            "EXTERNAL_OBSERVED_READONLY",
+            "WAITING_PERMISSION",
+            "WAITING_USER",
+        }:
             return False
         return bool(self._antigravity_tui_cascade_id(session))
 
@@ -1035,7 +1042,7 @@ class ChannelNativeRuntime:
         if channel is None:
             return
         interaction_id = str(entry.get("interaction_id", "") or "")
-        ctx = self.state.interactions.get(interaction_id) if interaction_id else None
+        ctx = self.state.interactions.find(interaction_id) if interaction_id else None
         if ctx is not None:
             view = ViewModelFactory(self.state.interactions).tui_rpc_queued(
                 ctx,
@@ -1114,9 +1121,11 @@ class ChannelNativeRuntime:
 
         async with self._antigravity_tui_queue_lock(session.session_id):
             existing_queue = self._antigravity_tui_queues.get(session.session_id, [])
-            should_queue_locally = (
-                strategy == "queue"
-                and (state.status == CASCADE_STATUS_RUNNING or bool(existing_queue))
+            waiting_on_tui = session.lifecycle_state in {"WAITING_PERMISSION", "WAITING_USER"}
+            should_queue_locally = strategy == "queue" and (
+                state.status == CASCADE_STATUS_RUNNING
+                or waiting_on_tui
+                or bool(existing_queue)
             )
             if not should_queue_locally:
                 try:
@@ -1231,6 +1240,18 @@ class ChannelNativeRuntime:
             queue = self._antigravity_tui_queues.get(session.session_id, [])
             index = next((i for i, item in enumerate(queue) if item.get("queue_id") == queue_id), -1)
             if index < 0:
+                stale_entry = {
+                    "queue_id": queue_id,
+                    "interaction_id": ctx.interaction_id,
+                    "preview": str(ctx.tool_input.get("preview", "") or ""),
+                    "card_message_id": str(getattr(inbound, "message_id", "") or ""),
+                }
+                await self._update_antigravity_queue_card(
+                    session,
+                    stale_entry,
+                    state="failed",
+                    detail="这条排队消息已失效（可能因服务重启或已发送），请重新发送。",
+                )
                 return SubmitResult(False, BlockedReason.ALREADY_DECIDED)
             entry = queue.pop(index)
             if not queue:
@@ -1242,6 +1263,14 @@ class ChannelNativeRuntime:
                 return SubmitResult(True)
             if action != "tui_rpc_escalate":
                 return SubmitResult(False, BlockedReason.INVALID_TOKEN)
+            if session.status == "stopped" or not self._antigravity_tui_cowrite_enabled(session):
+                await self._update_antigravity_queue_card(
+                    session,
+                    entry,
+                    state="failed",
+                    detail="原终端会话已结束或已接管，请重新发送。",
+                )
+                return SubmitResult(False, BlockedReason.SESSION_STOPPED)
             cascade_id = str(entry.get("cascade_id") or self._antigravity_tui_cascade_id(session))
             try:
                 await self._antigravity_local_rpc_client.ainject_message(
@@ -1303,6 +1332,10 @@ class ChannelNativeRuntime:
                     await self._update_antigravity_queue_card(
                         session, item, state="failed", detail=stale_reason
                     )
+                return 0
+            # While the TUI is paused on a permission or AskUserQuestion prompt,
+            # keep queued messages intact until the prompt resolves and the turn finishes.
+            if session.lifecycle_state in {"WAITING_PERMISSION", "WAITING_USER"}:
                 return 0
 
             entry = queue[0]
@@ -1456,7 +1489,7 @@ class ChannelNativeRuntime:
         turn = await self.orchestrator.prepare_turn_from_inbound(steered_inbound)
         if isinstance(turn, SubmitResult):
             return turn
-        return await self.orchestrator.submit_user_input(
+        result = await self.orchestrator.submit_user_input(
             session.session_id,
             turn,
             actor=actor,
@@ -1464,6 +1497,22 @@ class ChannelNativeRuntime:
             ack_message_id=inbound.message_id,
             delivery_strategy_override="immediate",
         )
+        if not result.accepted:
+            reason = str(result.reason or "")
+            note = _REJECTION_NOTES.get(reason, "") if reason != "stale_inbound" else ""
+            if note:
+                try:
+                    await channel.send_view(binding, {"type": "text", "text": note})
+                except Exception as exc:
+                    _log_degrade(
+                        "rejection_note_send_failed",
+                        reason=reason,
+                        chat_id=inbound.chat_id,
+                        message_id=inbound.message_id,
+                        sender_id=inbound.sender_id,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+        return result
 
     async def _handle_repo_command(self, channel, inbound, session, argument: str) -> SubmitResult:
         binding = self._command_reply_binding(inbound, session)
@@ -4457,7 +4506,14 @@ class ChannelNativeRuntime:
             if hook_type == "stop":
                 flusher = getattr(self, "_flush_antigravity_tui_queue", None)
                 if callable(flusher):
-                    await flusher(session)
+                    try:
+                        await flusher(session)
+                    except Exception as exc:
+                        _log_degrade(
+                            "antigravity_tui_queue_flush_on_stop_failed",
+                            session_id=session.session_id,
+                            error=exc,
+                        )
             return
         # The permission-request hook already sent the orange notice card;
         # Claude's follow-up Notification ("Claude needs your permission")
@@ -4508,7 +4564,14 @@ class ChannelNativeRuntime:
         if hook_type == "stop":
             flusher = getattr(self, "_flush_antigravity_tui_queue", None)
             if callable(flusher):
-                await flusher(session)
+                try:
+                    await flusher(session)
+                except Exception as exc:
+                    _log_degrade(
+                        "antigravity_tui_queue_flush_on_stop_failed",
+                        session_id=session.session_id,
+                        error=exc,
+                    )
 
     def save_state(self) -> None:
         self.state_store.save(self.state)

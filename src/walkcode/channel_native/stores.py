@@ -1389,6 +1389,9 @@ class InteractionStore:
         self._interactions[interaction_id] = ctx
         return ctx
 
+    def find(self, interaction_id: str) -> InteractionContext | None:
+        return self._interactions.get(interaction_id)
+
     def settle_interaction(self, interaction_id: str, *, status: str = "decided") -> None:
         ctx = self._interactions.get(interaction_id)
         if ctx is not None and ctx.decision is None:

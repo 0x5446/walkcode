@@ -771,7 +771,9 @@ class AntigravityLocalRpcEndToEndTests(unittest.TestCase):
 
         # 2) Brand-new session with no userInput step -> degrades cleanly to takeover.
         self.server.steps_by_cascade[self.cascade_id] = []
-        runtime_auto, api_auto, _ = self._runtime()
+        runtime_auto, api_auto, _ = self._runtime(
+            env_extra={"WALKCODE_STATE_PATH": str(self.tmp_dir / "state-auto.json")}
+        )
         session_auto = self._attach_observed_agy_tui(runtime_auto)
         api_auto.calls.clear()
         stderr = io.StringIO()
@@ -822,6 +824,171 @@ class AntigravityLocalRpcEndToEndTests(unittest.TestCase):
                 and (p.get("view") or {}).get("state") == "failed"
                 for m, p in api.calls
             )
+        )
+
+    def test_waiting_permission_preserves_queue_until_turn_completes(self):
+        self._enable_live_discovery()
+        self.server.status_by_cascade[self.cascade_id] = CASCADE_STATUS_RUNNING
+        runtime, api, _ = self._runtime()
+        session = self._attach_observed_agy_tui(runtime)
+        root_id = session.channel_binding.root_message_id
+
+        asyncio.run(
+            runtime.process_channel_event(self._reply_payload(root_id, "审批完再执行这条"))
+        )
+        self.assertEqual(len(runtime._antigravity_tui_queues[session.session_id]), 1)
+
+        # TUI pauses on a permission prompt: background flusher must NOT drop the queue!
+        session.lifecycle_state = "WAITING_PERMISSION"
+        self.server.status_by_cascade[self.cascade_id] = CASCADE_STATUS_IDLE
+        api.calls.clear()
+        self.assertEqual(asyncio.run(runtime._flush_antigravity_tui_queues_once()), 0)
+        self.assertEqual(len(runtime._antigravity_tui_queues[session.session_id]), 1)
+        self.assertEqual(self.server.sent_messages, [])
+
+        # Once permission resolves and TUI finishes back to EXTERNAL_OBSERVED_READONLY + IDLE:
+        session.lifecycle_state = "EXTERNAL_OBSERVED_READONLY"
+        self.assertEqual(asyncio.run(runtime._flush_antigravity_tui_queues_once()), 1)
+        self.assertEqual(len(self.server.sent_messages), 1)
+        self.assertEqual(self.server.sent_messages[0]["items"], [{"text": "审批完再执行这条"}])
+
+    def test_compacted_interaction_does_not_crash_queue_card_update_or_stop_hook(self):
+        self._enable_live_discovery()
+        self.server.status_by_cascade[self.cascade_id] = CASCADE_STATUS_RUNNING
+        runtime, api, _ = self._runtime()
+        session = self._attach_observed_agy_tui(runtime)
+        root_id = session.channel_binding.root_message_id
+
+        asyncio.run(
+            runtime.process_channel_event(self._reply_payload(root_id, "长任务后的排队消息"))
+        )
+        # Simulate InteractionStore.compact() pruning the expired interaction after >1h.
+        runtime.state.interactions._interactions.clear()
+
+        self.server.status_by_cascade[self.cascade_id] = CASCADE_STATUS_IDLE
+        api.calls.clear()
+        res = asyncio.run(
+            runtime.process_tui_hook(
+                hook_type="stop",
+                agent="antigravity",
+                payload={
+                    "agent": "antigravity",
+                    "conversation_id": self.cascade_id,
+                    "cwd": str(self.tmp_dir),
+                    "last_assistant_message": "长任务完成了",
+                    "executionNum": 9,
+                },
+            )
+        )
+        self.assertTrue(res.accepted)
+        self.assertEqual(len(self.server.sent_messages), 1)
+        self.assertTrue(
+            any(
+                m == "editCard"
+                and (p.get("view") or {}).get("type") == "tui_rpc_queued"
+                and (p.get("view") or {}).get("state") == "sent"
+                for m, p in api.calls
+            )
+        )
+
+    def test_restart_orphaned_queue_card_click_and_closed_session_escalate_flip_to_failed(self):
+        self._enable_live_discovery()
+        self.server.status_by_cascade[self.cascade_id] = CASCADE_STATUS_RUNNING
+        runtime, api, _ = self._runtime()
+        session = self._attach_observed_agy_tui(runtime)
+        root_id = session.channel_binding.root_message_id
+
+        api.calls.clear()
+        asyncio.run(
+            runtime.process_channel_event(self._reply_payload(root_id, "重启前排队消息"))
+        )
+        card_payload = next(
+            p
+            for m, p in api.calls
+            if m == "sendCard" and (p.get("view") or {}).get("type") == "tui_rpc_queued"
+        )
+        card_msg_id = str(card_payload["_returned_message_id"])
+        escalate_tok = next(
+            a["token"] for a in card_payload["view"]["actions"] if a["action"] == "tui_rpc_escalate"
+        )
+
+        # Simulate runtime restart clearing in-memory queues while state.json keeps interaction.
+        runtime._antigravity_tui_queues.clear()
+        api.calls.clear()
+        res = asyncio.run(
+            runtime.process_channel_event(
+                self._callback_payload(
+                    root_id, card_msg_id, "tui_rpc_escalate", escalate_tok, event_id="evt-cb-restart"
+                )
+            )
+        )
+        self.assertFalse(res.accepted)
+        self.assertEqual(self.server.sent_messages, [])
+        self.assertTrue(
+            any(
+                m == "editCard"
+                and p.get("message_id") == card_msg_id
+                and (p.get("view") or {}).get("state") == "failed"
+                for m, p in api.calls
+            )
+        )
+
+        # Close session (without bumping generation) -> escalate must refuse and flip failed.
+        api.calls.clear()
+        asyncio.run(
+            runtime.process_channel_event(
+                self._reply_payload(root_id, "关闭前排队", event_id="evt-before-close", message_id="om_bc")
+            )
+        )
+        card2 = next(
+            p
+            for m, p in api.calls
+            if m == "sendCard" and (p.get("view") or {}).get("type") == "tui_rpc_queued"
+        )
+        card2_id = str(card2["_returned_message_id"])
+        tok2 = next(
+            a["token"] for a in card2["view"]["actions"] if a["action"] == "tui_rpc_escalate"
+        )
+        session.status = "stopped"
+        api.calls.clear()
+        res2 = asyncio.run(
+            runtime.process_channel_event(
+                self._callback_payload(
+                    root_id, card2_id, "tui_rpc_escalate", tok2, event_id="evt-cb-closed"
+                )
+            )
+        )
+        self.assertFalse(res2.accepted)
+        self.assertEqual(self.server.sent_messages, [])
+        self.assertTrue(
+            any(
+                m == "editCard"
+                and p.get("message_id") == card2_id
+                and (p.get("view") or {}).get("state") == "failed"
+                for m, p in api.calls
+            )
+        )
+
+    def test_rpc_rejects_3xx_redirect_and_non_object_json_and_inherits_gemini_dir(self):
+        self._enable_live_discovery()
+        self.server.http_error_for_method["GetAllCascadeTrajectories"] = (302, "redirect")
+        client = AntigravityLocalRpcClient(home=self.agy_home)
+        with self.assertRaises(AntigravityLocalRpcError) as err:
+            client.inspect_cascade(self.cascade_id)
+        self.assertEqual(err.exception.reason, "rpc_http_error")
+
+        # Verify default home falls back to WALKCODE_ANTIGRAVITY_GEMINI_DIR/APP_DATA_DIR
+        runtime_custom, _, _ = self._runtime(
+            env_extra={
+                "WALKCODE_ANTIGRAVITY_HOME": "",
+                "WALKCODE_ANTIGRAVITY_GEMINI_DIR": str(self.tmp_dir / "custom-gem"),
+                "WALKCODE_ANTIGRAVITY_APP_DATA_DIR": "custom-agy",
+                "WALKCODE_STATE_PATH": str(self.tmp_dir / "state-custom.json"),
+            }
+        )
+        self.assertEqual(
+            runtime_custom._antigravity_local_rpc_client.home,
+            self.tmp_dir / "custom-gem" / "custom-agy",
         )
 
 
