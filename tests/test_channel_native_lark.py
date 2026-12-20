@@ -2197,3 +2197,297 @@ class RetiredTelegramStateTests(_LarkRuntimeHarness):
 
         # Nothing is delivered to the Lark bot on behalf of the old binding.
         self.assertEqual(api.calls, [])
+
+
+class LarkUnauthorizedAlertTests(_LarkRuntimeHarness):
+    def test_unauthorized_sender_logs_and_alerts_operator_chat_without_replying_to_sender(self):
+        runtime, api, transport = self._runtime(
+            env_extra={
+                "LARK_ALLOWED_CHAT_IDS": "oc_chat",
+                "LARK_ALLOWED_OPEN_IDS": "ou_owner",
+                "LARK_UNAUTHORIZED_ALERT_CHAT_ID": "oc_alert",
+            },
+            scripted_events=[],
+        )
+        runtime._now = _Clock(1_765_000_000.0)
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = asyncio.run(
+                runtime.process_channel_event(
+                    self._message_payload(
+                        event_id="evt-unauth-1",
+                        chat_id="oc_chat",
+                        sender="ou_stranger",
+                        text="secret probe",
+                        message_id="om_str",
+                    )
+                )
+            )
+
+        self.assertFalse(result.accepted)
+        self.assertEqual(result.reason, BlockedReason.UNAUTHORIZED)
+        self.assertEqual(transport.submitted_turns, [])
+        log_output = stderr.getvalue()
+        self.assertIn("walkcode degrade=unauthorized_inbound_rejected", log_output)
+        self.assertIn("sender_id=ou_stranger", log_output)
+        self.assertIn("chat_id=oc_chat", log_output)
+        self.assertIn("at=", log_output)
+        self.assertIn("reason=sender_not_allowed", log_output)
+
+        self.assertEqual(len(api.calls), 1)
+        method, payload = api.calls[0]
+        self.assertEqual(method, "sendMessage")
+        self.assertEqual(payload["chat_id"], "oc_alert")
+        self.assertEqual(payload["root_id"], "")
+        self.assertIn("ou_stranger", payload["text"])
+        self.assertIn("oc_chat", payload["text"])
+        self.assertIn("sender_not_allowed", payload["text"])
+        self.assertNotIn("secret probe", payload["text"])
+
+    def test_unauthorized_chat_and_sender_reports_combined_reason_without_replying_to_source(self):
+        runtime, api, transport = self._runtime(
+            env_extra={
+                "LARK_ALLOWED_CHAT_IDS": "oc_allowed",
+                "LARK_ALLOWED_OPEN_IDS": "ou_owner",
+                "LARK_UNAUTHORIZED_ALERT_CHAT_ID": "oc_alert",
+            },
+            scripted_events=[],
+        )
+        runtime._now = _Clock(1_765_000_010.0)
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = asyncio.run(
+                runtime.process_channel_event(
+                    self._message_payload(
+                        event_id="evt-unauth-2",
+                        chat_id="oc_stranger_dm",
+                        sender="ou_stranger",
+                        text="hello bot",
+                        message_id="om_dm",
+                    )
+                )
+            )
+
+        self.assertFalse(result.accepted)
+        self.assertEqual(result.reason, BlockedReason.UNAUTHORIZED)
+        self.assertEqual(transport.submitted_turns, [])
+        log_output = stderr.getvalue()
+        self.assertIn("sender_id=ou_stranger", log_output)
+        self.assertIn("chat_id=oc_stranger_dm", log_output)
+        self.assertIn("reason=chat_and_sender_not_allowed", log_output)
+
+        self.assertEqual(len(api.calls), 1)
+        _, payload = api.calls[0]
+        self.assertEqual(payload["chat_id"], "oc_alert")
+        self.assertEqual(payload["root_id"], "")
+        self.assertIn("ou_stranger", payload["text"])
+        self.assertIn("oc_stranger_dm", payload["text"])
+        self.assertIn("chat_and_sender_not_allowed", payload["text"])
+
+    def test_unauthorized_chat_from_allowed_sender_reports_chat_not_allowed(self):
+        runtime, api, _ = self._runtime(
+            env_extra={
+                "LARK_ALLOWED_CHAT_IDS": "oc_allowed",
+                "LARK_ALLOWED_OPEN_IDS": "ou_owner",
+                "LARK_UNAUTHORIZED_ALERT_CHAT_ID": "oc_alert",
+            },
+            scripted_events=[],
+        )
+        runtime._now = _Clock(1_765_000_020.0)
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = asyncio.run(
+                runtime.process_channel_event(
+                    self._message_payload(
+                        event_id="evt-unauth-3",
+                        chat_id="oc_other_group",
+                        sender="ou_owner",
+                        message_id="om_grp",
+                    )
+                )
+            )
+
+        self.assertFalse(result.accepted)
+        self.assertEqual(result.reason, BlockedReason.UNAUTHORIZED)
+        self.assertIn("reason=chat_not_allowed", stderr.getvalue())
+        self.assertEqual(len(api.calls), 1)
+        self.assertEqual(api.calls[0][1]["chat_id"], "oc_alert")
+        self.assertIn("chat_not_allowed", api.calls[0][1]["text"])
+
+    def test_unauthorized_alert_rate_limited_per_sender_while_logging_every_rejection(self):
+        clock = _Clock(1_765_000_100.0)
+        runtime, api, _ = self._runtime(
+            env_extra={
+                "LARK_ALLOWED_CHAT_IDS": "oc_allowed",
+                "LARK_ALLOWED_OPEN_IDS": "ou_owner",
+                "LARK_UNAUTHORIZED_ALERT_CHAT_ID": "oc_alert",
+                "LARK_UNAUTHORIZED_ALERT_COOLDOWN_SECONDS": "60",
+            },
+            scripted_events=[],
+        )
+        runtime._now = clock
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            # 1st attempt from sender A -> alerts
+            asyncio.run(
+                runtime.process_channel_event(
+                    self._message_payload(
+                        event_id="evt-a1", chat_id="oc_dm_a", sender="ou_a", message_id="om_a1"
+                    )
+                )
+            )
+            # 2nd attempt from sender A within cooldown -> logged, alert suppressed
+            clock.now += 15.0
+            asyncio.run(
+                runtime.process_channel_event(
+                    self._message_payload(
+                        event_id="evt-a2", chat_id="oc_dm_a", sender="ou_a", message_id="om_a2"
+                    )
+                )
+            )
+            # Different sender B -> alerts immediately
+            asyncio.run(
+                runtime.process_channel_event(
+                    self._message_payload(
+                        event_id="evt-b1", chat_id="oc_dm_b", sender="ou_b", message_id="om_b1"
+                    )
+                )
+            )
+            # Sender A again after cooldown expires -> alerts again
+            clock.now += 50.0
+            asyncio.run(
+                runtime.process_channel_event(
+                    self._message_payload(
+                        event_id="evt-a3", chat_id="oc_dm_a", sender="ou_a", message_id="om_a3"
+                    )
+                )
+            )
+
+        log_lines = [
+            line
+            for line in stderr.getvalue().splitlines()
+            if "walkcode degrade=unauthorized_inbound_rejected" in line
+        ]
+        self.assertEqual(len(log_lines), 4)
+        self.assertEqual(len(api.calls), 3)
+        self.assertIn("ou_a", api.calls[0][1]["text"])
+        self.assertIn("ou_b", api.calls[1][1]["text"])
+        self.assertIn("ou_a", api.calls[2][1]["text"])
+
+    def test_unauthorized_alert_send_failure_is_logged_and_still_rejects(self):
+        class _FailingAlertApi(_FakeLarkApi):
+            async def _call(self, method, payload):
+                raise RuntimeError("lark api unavailable")
+
+        runtime, _, _ = self._runtime(
+            api=_FailingAlertApi(),
+            env_extra={
+                "LARK_ALLOWED_CHAT_IDS": "oc_allowed",
+                "LARK_ALLOWED_OPEN_IDS": "ou_owner",
+                "LARK_UNAUTHORIZED_ALERT_CHAT_ID": "oc_alert",
+            },
+            scripted_events=[],
+        )
+        runtime._now = _Clock(1_765_000_200.0)
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = asyncio.run(
+                runtime.process_channel_event(
+                    self._message_payload(
+                        event_id="evt-fail", chat_id="oc_other", sender="ou_stranger"
+                    )
+                )
+            )
+
+        self.assertFalse(result.accepted)
+        self.assertEqual(result.reason, BlockedReason.UNAUTHORIZED)
+        log_output = stderr.getvalue()
+        self.assertIn("walkcode degrade=unauthorized_inbound_rejected", log_output)
+        self.assertIn("walkcode degrade=unauthorized_alert_send_failed", log_output)
+        self.assertIn("lark api unavailable", log_output)
+
+    def test_failed_alert_send_still_respects_cooldown_to_prevent_api_storm(self):
+        attempts = []
+
+        class _CountingFailingAlertApi(_FakeLarkApi):
+            async def _call(self, method, payload):
+                attempts.append((method, dict(payload)))
+                raise RuntimeError("bot removed from alert chat")
+
+        clock = _Clock(1_765_000_300.0)
+        runtime, _, _ = self._runtime(
+            api=_CountingFailingAlertApi(),
+            env_extra={
+                "LARK_ALLOWED_CHAT_IDS": "oc_allowed",
+                "LARK_ALLOWED_OPEN_IDS": "ou_owner",
+                "LARK_UNAUTHORIZED_ALERT_CHAT_ID": "oc_broken_alert",
+                "LARK_UNAUTHORIZED_ALERT_COOLDOWN_SECONDS": "120",
+            },
+            scripted_events=[],
+        )
+        runtime._now = clock
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            asyncio.run(
+                runtime.process_channel_event(
+                    self._message_payload(event_id="evt-f1", chat_id="oc_bad", sender="ou_x")
+                )
+            )
+            clock.now += 10.0
+            asyncio.run(
+                runtime.process_channel_event(
+                    self._message_payload(event_id="evt-f2", chat_id="oc_bad", sender="ou_x")
+                )
+            )
+        self.assertEqual(len(attempts), 1)
+
+    def test_unauthorized_alert_disabled_and_callback_and_zero_cooldown(self):
+        # 1) Unset alert chat -> logs rejection with zero API calls.
+        runtime_no_alert, api_no_alert, _ = self._runtime(
+            env_extra={
+                "LARK_ALLOWED_CHAT_IDS": "oc_allowed",
+                "LARK_ALLOWED_OPEN_IDS": "ou_owner",
+            },
+            scripted_events=[],
+        )
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            res = asyncio.run(
+                runtime_no_alert.process_channel_event(
+                    self._message_payload(event_id="evt-na", chat_id="oc_bad", sender="ou_stranger")
+                )
+            )
+        self.assertFalse(res.accepted)
+        self.assertEqual(api_no_alert.calls, [])
+        self.assertIn("unauthorized_inbound_rejected", err.getvalue())
+
+        # 2) Unauthorized card callback with cooldown=0 -> alerts with callback label, does not grow cache.
+        runtime_cb, api_cb, _ = self._runtime(
+            env_extra={
+                "LARK_ALLOWED_CHAT_IDS": "oc_allowed",
+                "LARK_UNAUTHORIZED_ALERT_CHAT_ID": "oc_alert",
+                "LARK_UNAUTHORIZED_ALERT_COOLDOWN_SECONDS": "0",
+            },
+            scripted_events=[],
+        )
+        cb_payload = {
+            "event_id": "evt-cb-unauth",
+            "event": {
+                "open_id": "ou_stranger",
+                "chat_id": "oc_other_chat",
+                "root_id": "om_root",
+                "message_id": "om_card",
+                "action": {"value": {"action": "allow", "token": "tok-1"}},
+            },
+        }
+        with contextlib.redirect_stderr(io.StringIO()):
+            cb_res = asyncio.run(runtime_cb.process_channel_event(cb_payload))
+        self.assertFalse(cb_res.accepted)
+        self.assertEqual(len(api_cb.calls), 1)
+        self.assertIn("卡片回调", api_cb.calls[0][1]["text"])
+        self.assertIn("chat_not_allowed", api_cb.calls[0][1]["text"])
+        self.assertEqual(runtime_cb._unauthorized_alert_last_sent, {})

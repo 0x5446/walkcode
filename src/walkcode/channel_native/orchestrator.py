@@ -254,6 +254,14 @@ class ChannelAdapter(Protocol):
 
     def render_message_log(self, items: list[dict[str, Any]], *, skip_message_id: str = "") -> str: ...
 
+    def extract_thread_title(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        root_message_id: str = "",
+        skip_message_id: str = "",
+    ) -> str: ...
+
     async def send_view(self, binding: ChannelBinding, view_model: dict[str, Any]) -> str: ...
 
     async def edit_view(self, binding: ChannelBinding, message_id: str, view_model: dict[str, Any]) -> bool: ...
@@ -1988,7 +1996,11 @@ class Orchestrator:
             capabilities["status_card"] = True
             capabilities["native_topic"] = True
             capabilities["origin"] = inbound.channel_kind
-        title = _title_from_text(inbound.text)
+        raw = inbound.raw if isinstance(inbound.raw, dict) else {}
+        if "_walkcode_initial_title" in raw:
+            title = _clean_session_title(str(raw.get("_walkcode_initial_title", "") or ""))
+        else:
+            title = _clean_session_title(inbound.text)
         if title:
             capabilities["initial_title"] = title
         return capabilities

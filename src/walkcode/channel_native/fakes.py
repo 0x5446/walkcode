@@ -61,6 +61,15 @@ class FakeChannelAdapter:
     def render_message_log(self, items: list[dict[str, Any]], *, skip_message_id: str = "") -> str:
         return ""
 
+    def extract_thread_title(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        root_message_id: str = "",
+        skip_message_id: str = "",
+    ) -> str:
+        return ""
+
     async def send_view(self, binding: ChannelBinding, view_model: dict[str, Any]) -> str:
         self.sent_views.append({"binding": binding.key(), "view": dict(view_model)})
         return f"msg-{len(self.sent_views)}"
