@@ -253,6 +253,17 @@ from .codex_transport import (
     _CodexToolItemSpec,
     UNSAFE_SANDBOX_MESSAGE,
 )
+from .antigravity_local_rpc import (
+    AntigravityCascadeState,
+    AntigravityLocalRpcClient,
+    AntigravityLocalRpcEndpoint,
+    AntigravityLocalRpcError,
+    AntigravityLocalRpcInjectResult,
+    CASCADE_STATUS_IDLE,
+    CASCADE_STATUS_RUNNING,
+    DELIVERY_STRATEGIES,
+    discover_antigravity_rpc_endpoint,
+)
 from .antigravity_transport import (
     ANTIGRAVITY_ALLOWED_MODES,
     AntigravityAcpClient,
@@ -302,6 +313,15 @@ __all__ = [
     "AgentTransport",
     "AntigravityAcpClient",
     "AntigravityAcpTransport",
+    "AntigravityCascadeState",
+    "AntigravityLocalRpcClient",
+    "AntigravityLocalRpcEndpoint",
+    "AntigravityLocalRpcError",
+    "AntigravityLocalRpcInjectResult",
+    "CASCADE_STATUS_IDLE",
+    "CASCADE_STATUS_RUNNING",
+    "DELIVERY_STRATEGIES",
+    "discover_antigravity_rpc_endpoint",
     "AttachmentRef",
     "AuthorizationResult",
     "AuthorizationStore",

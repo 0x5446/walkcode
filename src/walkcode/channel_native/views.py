@@ -393,6 +393,7 @@ class ViewModelFactory:
         last_progress_event: str = "",
         last_event_seq: int = 0,
         readonly: bool = False,
+        cowrite_mode: str = "",
         actions: list[dict[str, Any]] | None = None,
         model: str = "",
         context_used: int = 0,
@@ -417,12 +418,50 @@ class ViewModelFactory:
             "last_progress_event": last_progress_event,
             "last_event_seq": last_event_seq,
             "readonly": readonly,
+            "cowrite_mode": cowrite_mode,
             "actions": list(actions or []),
             "model": model,
             "context_used": context_used,
             "context_limit": context_limit,
             # Background subagents still running inside the agent process.
             "background_tasks": background_tasks,
+        }
+
+    def tui_rpc_queued(
+        self,
+        ctx: InteractionContext,
+        *,
+        state: str = "queued",
+        preview: str = "",
+        detail: str = "",
+    ) -> dict[str, Any]:
+        actions: list[dict[str, Any]] = []
+        if state == "queued":
+            labels = {
+                "tui_rpc_escalate": "⚡ 立即插队",
+                "tui_rpc_cancel": "取消排队",
+            }
+            actions = [
+                {
+                    "action": action,
+                    "label": labels.get(action, action),
+                    "token": self.interactions.create_callback_token(
+                        ctx.interaction_id,
+                        action,
+                        generation=ctx.generation,
+                    ),
+                }
+                for action in ctx.actions
+            ]
+        return {
+            "type": "tui_rpc_queued",
+            "state": state,
+            "interaction_id": ctx.interaction_id,
+            "session_id": ctx.session_id,
+            "queue_id": str(ctx.transport_request_id or ""),
+            "preview": str(preview or ctx.tool_input.get("preview", "") or ""),
+            "detail": str(detail or ""),
+            "actions": actions,
         }
 
     @staticmethod
@@ -610,12 +649,31 @@ def render_view_text(view_model: dict[str, Any]) -> str:
         background_tasks = int(view_model.get("background_tasks", 0) or 0)
         if background_tasks:
             rows.append(f"Background tasks: {background_tasks}")
-        if view_model.get("readonly"):
+        if view_model.get("cowrite_mode") == "antigravity_local_rpc":
+            rows.append("Input: co-write via local agy RPC (queue by default, /steer for immediate)")
+        elif view_model.get("readonly"):
             rows.append("Input: read-only until takeover")
         reason = str(view_model.get("reason", "") or "")
         if reason:
             rows.append(f"Reason: {reason}")
         return "\n".join(rows)
+    if view_type == "tui_rpc_queued":
+        state = str(view_model.get("state", "queued") or "queued")
+        preview = str(view_model.get("preview", "") or "").strip()
+        detail = str(view_model.get("detail", "") or "").strip()
+        header = {
+            "queued": "⏳ 已加入排队（终端执行中）",
+            "escalated": "⚡ 已立即插队提交",
+            "sent": "✅ 已自动发送至终端",
+            "cancelled": "已取消排队",
+            "failed": "⚠️ 排队消息发送失败",
+        }.get(state, f"排队状态：{state}")
+        parts = [header]
+        if preview:
+            parts.append(preview)
+        if detail:
+            parts.append(detail)
+        return "\n".join(parts)
     if view_type == "error":
         return f"{view_model.get('code', 'error')}: {view_model.get('message', '')}"
     if view_type == "model_choice":

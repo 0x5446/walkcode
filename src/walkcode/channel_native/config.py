@@ -441,6 +441,26 @@ def _configured_agent_options(source: Any) -> dict[str, dict[str, Any]]:
         antigravity["gate_tools"] = [
             tool.strip() for tool in agy_gate_tools.split(",") if tool.strip()
         ]
+    agy_tui_rpc_mode = str(source.get("WALKCODE_ANTIGRAVITY_TUI_RPC_MODE") or "").strip().lower()
+    if agy_tui_rpc_mode:
+        if agy_tui_rpc_mode not in {"auto", "off"}:
+            raise ChannelConfigError(
+                f"invalid WALKCODE_ANTIGRAVITY_TUI_RPC_MODE: {agy_tui_rpc_mode}; use auto or off"
+            )
+        antigravity["tui_rpc_mode"] = agy_tui_rpc_mode
+    agy_tui_rpc_strategy = (
+        str(source.get("WALKCODE_ANTIGRAVITY_TUI_RPC_DELIVERY_STRATEGY") or "").strip().lower()
+    )
+    if agy_tui_rpc_strategy:
+        if agy_tui_rpc_strategy not in {"queue", "immediate", "default"}:
+            raise ChannelConfigError(
+                "invalid WALKCODE_ANTIGRAVITY_TUI_RPC_DELIVERY_STRATEGY: "
+                f"{agy_tui_rpc_strategy}; use queue, immediate, or default"
+            )
+        antigravity["tui_rpc_delivery_strategy"] = agy_tui_rpc_strategy
+    agy_home = str(source.get("WALKCODE_ANTIGRAVITY_HOME") or "").strip()
+    if agy_home:
+        antigravity["antigravity_home"] = str(Path(agy_home).expanduser())
     return {
         "claude": claude,
         "codex": codex,
