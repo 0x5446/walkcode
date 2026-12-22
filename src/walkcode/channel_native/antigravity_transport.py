@@ -1077,7 +1077,19 @@ class AntigravityAcpTransport:
                 if isinstance(opts, list):
                     self._ingest_config_options(conv_id, opts)
                 return out
-            if update_type in {"session_info_update", "available_commands_update", "current_mode_update"}:
+            if update_type == "session_info_update":
+                native_title = str(
+                    update.get("title") or update.get("summary") or ""
+                ).strip()
+                if native_title:
+                    out.append(
+                        AgentEvent(
+                            AgentEventType.SESSION_TITLE,
+                            {"title": native_title},
+                        )
+                    )
+                return out
+            if update_type in {"available_commands_update", "current_mode_update"}:
                 return out
             if update_type in {"tool_call", "tool_call_update"}:
                 saw_usage_after_activity = False
@@ -1258,7 +1270,8 @@ class AntigravityAcpTransport:
                                 return
                             if isinstance(popped, dict):
                                 for event in _translate_message(popped):
-                                    emitted_any = True
+                                    if event.type != AgentEventType.SESSION_TITLE:
+                                        emitted_any = True
                                     yield event
                         while not queue.empty():
                             buffered = queue.get_nowait()
@@ -1273,7 +1286,8 @@ class AntigravityAcpTransport:
                                 return
                             if isinstance(buffered, dict):
                                 for event in _translate_message(buffered):
-                                    emitted_any = True
+                                    if event.type != AgentEventType.SESSION_TITLE:
+                                        emitted_any = True
                                     yield event
                         if saw_fresh_item:
                             quiet_since = time.monotonic()
@@ -1382,7 +1396,8 @@ class AntigravityAcpTransport:
                         return
                     if isinstance(item, dict):
                         for event in _translate_message(item):
-                            emitted_any = True
+                            if event.type != AgentEventType.SESSION_TITLE:
+                                emitted_any = True
                             yield event
                 if active is not None and active[1] in done:
                     if self._submitting_prompts.get(handle.handle_id, 0) > 0:
@@ -1404,7 +1419,8 @@ class AntigravityAcpTransport:
                     popped = await _stop_get_task()
                     if popped is not None and not isinstance(popped, _AcpStreamFailure) and isinstance(popped, dict):
                         for event in _translate_message(popped):
-                            emitted_any = True
+                            if event.type != AgentEventType.SESSION_TITLE:
+                                emitted_any = True
                             yield event
                     # Drain any notifications already buffered ahead of the prompt response.
                     while not queue.empty():
@@ -1413,7 +1429,8 @@ class AntigravityAcpTransport:
                             break
                         if isinstance(buffered, dict):
                             for event in _translate_message(buffered):
-                                emitted_any = True
+                                if event.type != AgentEventType.SESSION_TITLE:
+                                    emitted_any = True
                                 yield event
                     # Re-check after any yields during queue drain: a follow-up
                     # submit_turn or shutdown may have happened while suspended.

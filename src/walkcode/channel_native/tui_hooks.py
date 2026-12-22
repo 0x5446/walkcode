@@ -33,6 +33,7 @@ from .process_control import (
     _command_is_antigravity_print_process,
     _command_is_antigravity_tui_process,
     _command_is_claude_headless_sdk_process,
+    _command_is_claude_print_process,
     _command_is_claude_tui_process,
     _command_is_codex_app_server_process,
     _command_is_codex_tui_process,
@@ -505,7 +506,11 @@ def _tui_hook_is_walkcode_headless_transport(transport_kind: str, payload: dict[
     if not commands:
         return False
     if transport_kind == "claude_headless":
-        return any(_command_is_claude_headless_sdk_process(command) for command in commands)
+        return any(
+            _command_is_claude_headless_sdk_process(command)
+            or _command_is_claude_print_process(command)
+            for command in commands
+        )
     if transport_kind == "antigravity_acp":
         return any(
             _command_is_antigravity_acp_process(command)

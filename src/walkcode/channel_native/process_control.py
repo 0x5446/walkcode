@@ -54,9 +54,34 @@ def _command_is_claude_headless_sdk_process(command: str) -> bool:
     return "claude" in value and "--input-format stream-json" in value and "--output-format stream-json" in value
 
 
+def _command_is_claude_print_process(command: str) -> bool:
+    """True for one-shot ``claude -p`` / ``claude --print`` invocations.
+
+    Print-mode subprocesses (such as optional title summarization or scripted
+    helpers) are not interactive user TUIs and must never open mirrored
+    topics or be terminated as TUI processes (ADR 0037).
+    """
+    value = str(command or "")
+    if _command_executable_basename(value) not in {"claude", "claude-code"}:
+        return False
+    try:
+        parts = shlex.split(value)
+    except ValueError:
+        parts = value.split()
+    return any(
+        part in {"-p", "--print", "--no-session-persistence"}
+        or part.startswith("--print=")
+        for part in parts[1:]
+    )
+
+
 def _command_is_claude_tui_process(command: str) -> bool:
     value = str(command or "")
-    if not value or _command_is_claude_headless_sdk_process(value):
+    if (
+        not value
+        or _command_is_claude_headless_sdk_process(value)
+        or _command_is_claude_print_process(value)
+    ):
         return False
     return _command_executable_basename(value) in {"claude", "claude-code"}
 

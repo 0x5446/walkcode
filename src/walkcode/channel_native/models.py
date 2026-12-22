@@ -69,6 +69,10 @@ class AgentEventType:
     # still running inside the agent process. count == 0 means the ledger just
     # drained. Never rendered as channel text; drives status card + liveness.
     BACKGROUND_TASKS = "background.tasks"
+    # Native agent-generated session title (e.g., Antigravity ACP
+    # session_info_update.title or Codex thread/name/updated). Never rendered
+    # as channel text or progress noise; only refreshes the root status card.
+    SESSION_TITLE = "session.title"
 
 
 class DeliveryStatus:

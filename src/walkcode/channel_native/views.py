@@ -504,8 +504,8 @@ class ViewModelFactory:
 
 
 def render_view_text(view_model: dict[str, Any]) -> str:
-    if view_model.get("type") == "background_tasks":
-        # Ledger beat for the status card; never rendered as channel text.
+    if view_model.get("type") in {"background_tasks", "session_title"}:
+        # Status-card metadata only; never rendered as channel text.
         return ""
     if "text" in view_model:
         return str(view_model["text"])

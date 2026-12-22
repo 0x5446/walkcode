@@ -248,6 +248,41 @@ class HealthCardTests(unittest.TestCase):
         rendered = json.dumps(message["content"], ensure_ascii=False)
         self.assertNotIn("abc`", rendered)
 
+    def test_health_card_editing_title_renders_safe_form_without_div_children(self):
+        message = render_lark_message(
+            {
+                "type": "health",
+                "status": "idle",
+                "title": "HomePC 休眠",
+                "session_id": "sess-1",
+                "transport": "antigravity_acp",
+                "elapsed": 12.0,
+                "cwd": "/tmp",
+                "editing_title": True,
+                "actions": [{"action": "edit_title", "label": "✏️ 改标题"}],
+            }
+        )
+
+        elements = message["content"]["elements"]
+        forms = [el for el in elements if isinstance(el, dict) and el.get("tag") == "form"]
+        self.assertEqual(len(forms), 1)
+        form = forms[0]
+        self.assertEqual(form["name"], "title_form")
+        # Feishu Card 1.0 drops the whole form if it contains any div child.
+        self.assertFalse(
+            any(child.get("tag") == "div" for child in form["elements"] if isinstance(child, dict))
+        )
+        inputs = [c for c in form["elements"] if c.get("tag") == "input"]
+        self.assertEqual(len(inputs), 1)
+        self.assertEqual(inputs[0]["name"], "title")
+        self.assertEqual(inputs[0]["default_value"], "HomePC 休眠")
+        submits = [c for c in form["elements"] if c.get("action_type") == "form_submit"]
+        self.assertEqual(len(submits), 1)
+        self.assertEqual(submits[0]["value"], {"action": "save_title"})
+        action_rows = [el for el in elements if isinstance(el, dict) and el.get("tag") == "action"]
+        self.assertEqual(len(action_rows), 1)
+        self.assertEqual(action_rows[0]["actions"][0]["value"], {"action": "cancel_edit_title"})
+
     def test_health_card_shows_model_and_context_usage(self):
         message = render_lark_message(
             {
