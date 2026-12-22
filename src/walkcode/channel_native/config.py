@@ -60,6 +60,15 @@ class ChannelNativeConfig:
     # Feishu waiting+takeover card after PreToolUse, so auto-approved or fast
     # terminal-approved tools never spam the channel.
     tui_prompt_notify_delay: float = 2.5
+    # Automatic concise thread title summarization:
+    #   auto (default): use native agent titles, plus HTTP LLM when configured
+    #   http: require HTTP OpenAI-compatible summarizer
+    #   claude: opt in to one-shot `claude -p --model haiku --no-session-persistence`
+    #   off: disable async LLM title summarization
+    title_summary: str = "auto"
+    title_llm_url: str = ""
+    title_llm_api_key: str = field(default="", repr=False)
+    title_llm_model: str = ""
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "ChannelNativeConfig":
@@ -126,6 +135,35 @@ class ChannelNativeConfig:
                     f"invalid WALKCODE_TUI_PROMPT_NOTIFY_DELAY: {notify_delay_raw}; must be a finite non-negative number"
                 )
             tui_prompt_notify_delay = parsed_delay
+        title_summary_raw = str(source.get("WALKCODE_TITLE_SUMMARY") or "").strip().lower()
+        title_summary = title_summary_raw or "auto"
+        if title_summary not in {"auto", "off", "http", "claude"}:
+            raise ChannelConfigError(
+                f"invalid WALKCODE_TITLE_SUMMARY: {title_summary_raw}; "
+                "use auto, off, http, or claude"
+            )
+        title_llm_url = str(source.get("WALKCODE_TITLE_LLM_URL") or "").strip()
+        if title_llm_url:
+            parsed_title_url = urllib.parse.urlsplit(title_llm_url)
+            if parsed_title_url.scheme not in {"http", "https"} or not parsed_title_url.hostname:
+                raise ChannelConfigError(
+                    f"invalid WALKCODE_TITLE_LLM_URL: {title_llm_url}; "
+                    "must be a full http:// or https:// URL with a host"
+                )
+        title_llm_api_key = str(source.get("WALKCODE_TITLE_LLM_API_KEY") or "").strip()
+        title_llm_model = str(source.get("WALKCODE_TITLE_LLM_MODEL") or "").strip()
+        if title_summary != "off" and title_llm_url and not title_llm_model:
+            raise ChannelConfigError(
+                "WALKCODE_TITLE_LLM_MODEL is required when WALKCODE_TITLE_LLM_URL is set"
+            )
+        if title_summary == "http" and not title_llm_url:
+            raise ChannelConfigError(
+                "WALKCODE_TITLE_SUMMARY=http requires WALKCODE_TITLE_LLM_URL and WALKCODE_TITLE_LLM_MODEL"
+            )
+        if title_summary == "claude" and agent != "claude":
+            raise ChannelConfigError(
+                "WALKCODE_TITLE_SUMMARY=claude is only supported when WALKCODE_AGENT=claude"
+            )
         return cls(
             channel=channel,
             agent=agent,
@@ -144,6 +182,10 @@ class ChannelNativeConfig:
             tui_hook_fresh_seconds=tui_hook_fresh_seconds,
             tui_sentinel_enabled=tui_sentinel_enabled,
             tui_prompt_notify_delay=tui_prompt_notify_delay,
+            title_summary=title_summary,
+            title_llm_url=title_llm_url,
+            title_llm_api_key=title_llm_api_key,
+            title_llm_model=title_llm_model,
         )
 
     @property

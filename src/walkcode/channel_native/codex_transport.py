@@ -1019,6 +1019,12 @@ class CodexAppServerTransport:
                     if not delta_model:
                         delta_model = str(event.payload.get("model", "") or "")
                     continue
+                if event.type == AgentEventType.SESSION_TITLE:
+                    # Native thread rename is metadata only: yield without
+                    # flushing partial text deltas mid-sentence or clearing
+                    # parked_on_human while a HITL card is open.
+                    yield event
+                    continue
                 if delta_parts:
                     delta_payload: dict[str, Any] = {"text": "".join(delta_parts)}
                     if delta_model:
@@ -1343,6 +1349,16 @@ class CodexAppServerTransport:
                 model = str(settings.get("model", "") or "")
                 if model and thread_id:
                     self._thread_models[thread_id] = model
+        if event_type == "thread/name/updated":
+            thread_title = str(
+                payload.get("threadName")
+                or payload.get("name")
+                or payload.get("title")
+                or ""
+            ).strip()
+            if thread_title:
+                return AgentEvent(AgentEventType.SESSION_TITLE, {"title": thread_title})
+            return None
         if event_type == "thread/tokenUsage/updated":
             usage = _codex_thread_token_usage(payload.get("tokenUsage"))
             turn_id = str(payload.get("turnId", "") or "")

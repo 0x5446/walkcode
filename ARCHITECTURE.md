@@ -161,23 +161,36 @@ scope costs context, never the turn.
 
 ## Session titles
 
-`Session.cached_title` is what the root card shows. It is refreshed at turn end
-through one entry point (`Orchestrator._maybe_refresh_session_title`), fed by
-all four turn-end signals: hooks.json `Stop` / `UserPromptSubmit` for the two
-TUI paths, and the event stream's `TURN_COMPLETED` for codex app-server and
-claude headless (those two never load the user-level hooks.json). On the codex
-JSON-RPC shape the completion notification carries no assistant text, so the
-drain loop accumulates `item/agentMessage/delta` text as fallback material.
+`Session.cached_title` is what the root card shows. Automatic updates flow
+through one entry point (`Orchestrator._maybe_refresh_session_title`), fed by:
+TUI hooks (`Stop` / `UserPromptSubmit`), structured turn completions
+(`TURN_COMPLETED`), native agent title updates (`AgentEventType.SESSION_TITLE`
+from Antigravity ACP `session_info_update`, Antigravity TUI local RPC
+`GetAllCascadeTrajectories` `summary`, and Codex `thread/name/updated`), and an
+optional non-blocking background LLM summarizer (`WALKCODE_TITLE_SUMMARY` /
+`WALKCODE_TITLE_LLM_*`). On the codex JSON-RPC shape the completion
+notification carries no assistant text, so the drain loop accumulates
+`item/agentMessage/delta` text as fallback material.
 
 Which title wins is decided by source rank, not by arrival order
 (`SESSION_TITLE_SOURCE_RANKS`): `tui_hook` (session-id placeholder) <
 `turn_digest` (last assistant message) < `initial_user_input` (the user's first
-prompt) < `llm_summary` (reserved). A rank upgrade applies immediately; a
-same-rank overwrite is throttled and only allowed for rolling sources —
-`initial_user_input` is one-shot, so later prompts never repaint the title.
-The throttle watermark (`Session.title_refreshed_at`) is persisted on the
-session rather than the transport, because one codex thread hops between TUI
-and app-server across takeover/handback.
+prompt) < `agent_summary` (native agent auto-title) < `llm_summary` (optional
+concise LLM summary) < `user_custom` (manual rename via the root status card's
+inline `✏️ 改标题` form or silent `/title <new title>`). A rank upgrade applies
+immediately; a same-rank overwrite is throttled and only allowed for rolling
+sources (`turn_digest`, `agent_summary`, `llm_summary`) — `initial_user_input`
+and `user_custom` are one-shot, so later prompts or automatic summaries never
+repaint a manually customized title.
+
+Root-card inline editing (`edit_title` / `save_title` / `cancel_edit_title`)
+patches the root card strictly in place (never demoting to a child card or
+posting new thread messages), pauses ordinary status refreshes while expanded
+(5-minute TTL) so in-progress typing is not clobbered, invalidates the
+status-card fingerprint on entry, and uses deferred per-action `ack_callback`
+toasts. The throttle watermark (`Session.title_refreshed_at`) is persisted on
+the session rather than the transport, because one codex thread hops between
+TUI and app-server across takeover/handback.
 
 The core stays channel-neutral (ADR 0070): the runtime picks the adapter,
 config parser (`_CHANNEL_CONFIG_PARSERS`) and live ingress bridge

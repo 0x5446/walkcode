@@ -16,6 +16,9 @@ import subprocess
 import sys
 import time
 import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
@@ -68,6 +71,7 @@ from .channel_native import (
     _log_degrade,
     _probe_processes,
     _ProcProbe,
+    _session_title_source_rank,
     compose_session_title,
     OutboxDispatcher,
     ResumeSpec,
@@ -723,12 +727,18 @@ class ChannelNativeRuntime:
         external_tui_controllers: dict[str, Any] | None = None,
         e2e_gates: dict[str, dict[str, Any]] | None = None,
         antigravity_local_rpc_client: AntigravityLocalRpcClient | None = None,
+        title_summarizer: Callable[..., Any] | None = None,
         now=time.time,
     ) -> "ChannelNativeRuntime":
         state_store = JsonFileStateStore(config.state_path, now=now)
         state = _load_or_create_state(state_store, now=now)
         channels = _build_channels(config, lark_api=lark_api)
         transport_map = transports or _build_transports(config)
+        effective_summarizer = (
+            title_summarizer
+            if title_summarizer is not None
+            else _build_title_summarizer(config, custom_transports=transports is not None)
+        )
         save_state = lambda: state_store.save(state)
         outbox_dispatcher = OutboxDispatcher(
             state.outbox,
@@ -749,6 +759,7 @@ class ChannelNativeRuntime:
             outbox_dispatcher=outbox_dispatcher,
             on_state_changed=save_state,
             handoff_continue=config.handoff_continue,
+            title_summarizer=effective_summarizer,
             now=now,
         )
         return cls(
@@ -896,7 +907,7 @@ class ChannelNativeRuntime:
                     "text": (
                         "Skills are not introspectable through the current "
                         f"{self.config.agent} structured transport yet.\n"
-                        "WalkCode-native commands: /status, /sessions, /model, /diff, /takeover, /reload."
+                        "WalkCode-native commands: /status, /sessions, /title, /model, /diff, /takeover, /reload."
                     ),
                 },
             )
@@ -940,6 +951,8 @@ class ChannelNativeRuntime:
             return await self._handle_repo_command(channel, inbound, session, argument)
         if name == "steer":
             return await self._handle_steer_command(channel, inbound, session, actor, argument)
+        if name == "title":
+            return await self._handle_title_command(channel, inbound, actor, argument)
         return SubmitResult(False, BlockedReason.NOT_FOUND)
 
     def _antigravity_tui_rpc_mode(self) -> str:
@@ -1131,6 +1144,12 @@ class ChannelNativeRuntime:
                 fallback="takeover_prompt",
             )
             return None
+        if state.summary:
+            changed = await self.orchestrator._maybe_refresh_session_title(
+                session, title=state.summary, source="agent_summary"
+            )
+            if changed:
+                await self.orchestrator.refresh_session_status_card(session)
 
         async with self._antigravity_tui_queue_lock(session.session_id):
             existing_queue = self._antigravity_tui_queues.get(session.session_id, [])
@@ -1526,6 +1545,66 @@ class ChannelNativeRuntime:
                         error=f"{type(exc).__name__}: {exc}",
                     )
         return result
+
+    async def _handle_title_command(
+        self,
+        channel,
+        inbound,
+        actor: ActorRef,
+        argument: str,
+    ) -> SubmitResult:
+        zh = getattr(channel, "locale", "") == "zh"
+        session = self.orchestrator.resolve_session_for_title_action(
+            inbound, is_card_callback=False
+        )
+        binding = self._command_reply_binding(inbound, session)
+
+        async def _reply(text: str) -> None:
+            await channel.send_view(binding, {"type": "text", "text": text})
+
+        if session is None:
+            await _reply(
+                "请在具体的话题里使用 `/title <新标题>`。"
+                if zh
+                else "Use `/title <new title>` inside a session thread."
+            )
+            return SubmitResult(False, BlockedReason.NOT_FOUND)
+        authz_result = self.orchestrator._authorize_session_control(
+            session.session_id, actor, action="edit_title"
+        )
+        if not authz_result.allowed:
+            await _reply(
+                "无权限修改这个话题的标题。"
+                if zh
+                else "You do not have permission to rename this topic."
+            )
+            return SubmitResult(False, authz_result.reason)
+        new_title = str(argument or "").strip()
+        if not new_title:
+            current = session.cached_title or session.session_id
+            await _reply(
+                f"当前标题：{current}\n用法：`/title <新标题>`（也可以直接点根卡片上的「✏️ 改标题」）。"
+                if zh
+                else f"Current title: {current}\nUsage: `/title <new title>` (or click '✏️ 改标题' on the root card)."
+            )
+            return SubmitResult(True, "bot_command")
+        ok, reason, message = await self.orchestrator.set_user_custom_title(
+            session, new_title
+        )
+        if not ok:
+            await _reply(
+                f"⚠️ 无法修改话题标题：{message}"
+                if zh
+                else f"⚠️ Failed to update topic title: {message}"
+            )
+            return SubmitResult(False, reason)
+        # User explicitly prefers zero confirmation reply message on success;
+        # a lightweight emoji reaction on the command message confirms receipt
+        # without adding a new bubble or overwriting the thread preview.
+        if session.channel_binding is not None:
+            self.orchestrator.revive_delivery(session.channel_binding)
+        await self.orchestrator._react_ack(session, inbound.message_id)
+        return SubmitResult(True, "title_updated")
 
     async def _handle_repo_command(self, channel, inbound, session, argument: str) -> SubmitResult:
         binding = self._command_reply_binding(inbound, session)
@@ -2408,6 +2487,7 @@ class ChannelNativeRuntime:
             if hasattr(bridge, "stop"):
                 bridge.stop()
             self._cancel_tui_waiting_timers()
+            await self.orchestrator.cancel_and_wait_title_summary_tasks()
             await self._stop_maintenance_tasks(maintenance_tasks)
             self.orchestrator.defer_event_drain = previous_defer_event_drain
 
@@ -4673,16 +4753,26 @@ class ChannelNativeRuntime:
         # A user prompt / turn end breaks the tool burst; next tools open a new card.
         self.orchestrator._seal_tool_progress_burst(session)
         if hook_type in {"user-prompt-submit", "stop"}:
-            # Turn-end signal for the two TUI paths (claude and codex both
-            # deliver it through hooks.json). The prompt is the stronger
-            # material — the stop bubble's last_assistant_message only has to
-            # cover sessions we attached to mid-flight, where the first prompt
-            # was submitted before the hook pipeline was watching.
+            # Turn-end signal for the TUI paths (claude, codex, antigravity).
+            # The prompt is the stronger material — the stop bubble's
+            # last_assistant_message only has to cover sessions we attached to
+            # mid-flight, where the first prompt was submitted before the hook
+            # pipeline was watching.
+            if hook_type == "user-prompt-submit" and text:
+                self.orchestrator._session_first_prompts.setdefault(
+                    session.session_id,
+                    str(text)[:1000],
+                )
             await self.orchestrator._maybe_refresh_session_title(
                 session,
                 user_text=text if hook_type == "user-prompt-submit" else "",
                 assistant_text=text if hook_type == "stop" else "",
             )
+            if hook_type == "stop":
+                self.orchestrator.schedule_llm_title_summary(
+                    session,
+                    assistant_text=text,
+                )
         await self.orchestrator.refresh_session_status_card(session)
         if hook_type == "user-prompt-submit":
             # ADR 0057：真实终端输入推进"最近一次被人说话"的时刻（hook
@@ -4705,6 +4795,11 @@ class ChannelNativeRuntime:
             idempotency_key=f"external_tui:{hook_type}:{session.last_event_seq}",
         )
         if hook_type == "stop":
+            # Pull Antigravity's native cascade summary AFTER delivering the
+            # assistant reply so local RPC discovery never delays message delivery.
+            puller = getattr(self, "_maybe_pull_antigravity_tui_native_title", None)
+            if callable(puller):
+                await puller(session)
             flusher = getattr(self, "_flush_antigravity_tui_queue", None)
             if callable(flusher):
                 try:
@@ -4715,6 +4810,28 @@ class ChannelNativeRuntime:
                         session_id=session.session_id,
                         error=exc,
                     )
+
+    async def _maybe_pull_antigravity_tui_native_title(self, session) -> None:
+        """Best-effort pull of Antigravity's auto-generated cascade summary on Stop."""
+        if self.config.agent != "antigravity" or self._antigravity_tui_rpc_mode() == "off":
+            return
+        if _session_title_source_rank(session.title_source) >= _session_title_source_rank(
+            "agent_summary"
+        ):
+            return
+        cascade_id = self._antigravity_tui_cascade_id(session)
+        if not cascade_id:
+            return
+        try:
+            state = await self._antigravity_local_rpc_client.ainspect_cascade(cascade_id)
+        except Exception:
+            return
+        if state.summary:
+            changed = await self.orchestrator._maybe_refresh_session_title(
+                session, title=state.summary, source="agent_summary"
+            )
+            if changed:
+                await self.orchestrator.refresh_session_status_card(session)
 
     def save_state(self) -> None:
         self.state_store.save(self.state)
@@ -5093,6 +5210,252 @@ def _codex_managed_daemon_available(codex_home: str = "") -> bool:
     return daemon.exists()
 
 
+_TITLE_SUMMARY_SYSTEM_PROMPT = (
+    "You generate ultra-concise chat thread titles. "
+    "Respond ONLY with a short 4-12 word/character topic title in the same language as the user's message. "
+    "Strip conversational fillers (e.g. '请帮我', '你说', '你去', '咱们有一个', 'can you'). "
+    "No quotes, no markdown, no trailing punctuation, no explanation."
+)
+_TITLE_SUMMARY_HTTP_MAX_BYTES = 65536
+_TITLE_SUMMARY_HTTP_TIMEOUT_SECONDS = 10.0
+_TITLE_SUMMARY_CLI_TIMEOUT_SECONDS = 15.0
+
+
+def _clean_llm_title_output(raw: str) -> str:
+    text = _clean_session_title(raw)
+    if not text:
+        return ""
+    while True:
+        updated = text.strip(" \t\r\n\"'“”‘’`「」【】[]*#").rstrip("。！？.!?：:；;")
+        if updated == text:
+            break
+        text = updated
+    return _clean_session_title(text)
+
+
+def _title_summary_user_prompt(*, user_text: str = "", assistant_text: str = "") -> str:
+    parts: list[str] = []
+    user_snippet = str(user_text or "").strip()[:600]
+    assistant_snippet = str(assistant_text or "").strip()[:400]
+    if user_snippet:
+        parts.append(f"User: {user_snippet}")
+    if assistant_snippet:
+        parts.append(f"Assistant: {assistant_snippet}")
+    return "\n".join(parts)
+
+
+class _TitleNoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse 3xx redirects so Authorization headers are never forwarded elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"unexpected redirect ({code})", headers, fp
+        )
+
+
+def _title_chat_completions_url(base_url: str) -> str:
+    parsed = urllib.parse.urlsplit(str(base_url or "").strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("title LLM URL must be a valid http:// or https:// URL")
+    path = parsed.path.rstrip("/")
+    if not path.endswith("/chat/completions"):
+        path = f"{path}/chat/completions"
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
+
+
+def _scrub_secret_from_text(text: str, *, api_key: str = "", url: str = "") -> str:
+    out = str(text or "")
+    if api_key and api_key in out:
+        out = out.replace(api_key, "***")
+    if url:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.password and parsed.password in out:
+            out = out.replace(parsed.password, "***")
+        if parsed.query and parsed.query in out:
+            out = out.replace(parsed.query, "***")
+    return out
+
+
+def _summarize_title_via_http_sync(
+    url: str,
+    api_key: str,
+    model: str,
+    *,
+    user_text: str = "",
+    assistant_text: str = "",
+    timeout: float = _TITLE_SUMMARY_HTTP_TIMEOUT_SECONDS,
+) -> str:
+    prompt = _title_summary_user_prompt(user_text=user_text, assistant_text=assistant_text)
+    if not prompt:
+        return ""
+    endpoint = _title_chat_completions_url(url)
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": _TITLE_SUMMARY_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        "max_tokens": 40,
+        "temperature": 0.2,
+    }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    opener = urllib.request.build_opener(_TitleNoRedirectHandler())
+    try:
+        with opener.open(req, timeout=max(1.0, float(timeout))) as resp:
+            raw = resp.read(_TITLE_SUMMARY_HTTP_MAX_BYTES).decode("utf-8", "replace")
+    except Exception as exc:
+        detail = _scrub_secret_from_text(
+            f"{type(exc).__name__}: {exc}", api_key=api_key, url=url
+        )
+        raise RuntimeError(f"title_llm_http_error: {detail}") from None
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        return ""
+    choices = parsed.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    first = choices[0]
+    if not isinstance(first, dict):
+        return ""
+    message = first.get("message")
+    content = message.get("content", "") if isinstance(message, dict) else first.get("text", "")
+    if isinstance(content, list):
+        content = "".join(
+            str(part.get("text", "") or "")
+            for part in content
+            if isinstance(part, dict)
+        )
+    return _clean_llm_title_output(str(content or ""))
+
+
+async def _summarize_title_via_http(
+    url: str,
+    api_key: str,
+    model: str,
+    *,
+    user_text: str = "",
+    assistant_text: str = "",
+    timeout: float = _TITLE_SUMMARY_HTTP_TIMEOUT_SECONDS,
+) -> str:
+    return await asyncio.to_thread(
+        _summarize_title_via_http_sync,
+        url,
+        api_key,
+        model,
+        user_text=user_text,
+        assistant_text=assistant_text,
+        timeout=timeout,
+    )
+
+
+async def _summarize_title_via_claude_cli(
+    claude_opts: dict[str, Any],
+    *,
+    user_text: str = "",
+    assistant_text: str = "",
+    timeout: float = _TITLE_SUMMARY_CLI_TIMEOUT_SECONDS,
+) -> str:
+    prompt_body = _title_summary_user_prompt(user_text=user_text, assistant_text=assistant_text)
+    if not prompt_body:
+        return ""
+    cli_path = str(claude_opts.get("cli_path") or shutil.which("claude") or "claude")
+    full_prompt = f"{_TITLE_SUMMARY_SYSTEM_PROMPT}\n\n{prompt_body}"
+    settings_payload: dict[str, Any] = {"disableAllHooks": True}
+    base_url = str(claude_opts.get("anthropic_base_url", "") or "").strip()
+    if base_url:
+        settings_payload["env"] = {"ANTHROPIC_BASE_URL": base_url}
+    argv = [
+        cli_path,
+        "-p",
+        "--model",
+        "haiku",
+        "--no-session-persistence",
+        "--output-format",
+        "text",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--settings",
+        json.dumps(settings_payload),
+    ]
+    env = dict(os.environ)
+    config_dir = str(claude_opts.get("config_dir", "") or "").strip()
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = config_dir
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    try:
+        stdout, _stderr = await asyncio.wait_for(
+            proc.communicate(input=full_prompt.encode("utf-8")),
+            timeout=max(1.0, float(timeout)),
+        )
+    except asyncio.TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.communicate()
+        raise RuntimeError("title_llm_claude_cli_timeout") from None
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.communicate()
+        raise
+    if proc.returncode != 0:
+        return ""
+    return _clean_llm_title_output(stdout.decode("utf-8", "replace"))
+
+
+def _build_title_summarizer(
+    config: ChannelNativeConfig,
+    *,
+    custom_transports: bool = False,
+) -> Callable[..., Any] | None:
+    mode = str(config.title_summary or "auto").strip().lower()
+    if mode == "off":
+        return None
+    if config.title_llm_url and config.title_llm_model and mode in {"auto", "http"}:
+        url = config.title_llm_url
+        api_key = config.title_llm_api_key
+        model = config.title_llm_model
+
+        async def _http_summarizer(*, user_text: str = "", assistant_text: str = "") -> str:
+            return await _summarize_title_via_http(
+                url,
+                api_key,
+                model,
+                user_text=user_text,
+                assistant_text=assistant_text,
+            )
+
+        return _http_summarizer
+    if mode == "claude" and config.agent == "claude" and not custom_transports:
+        claude_opts = dict(config.agent_options.get("claude", {}))
+
+        async def _claude_summarizer(*, user_text: str = "", assistant_text: str = "") -> str:
+            return await _summarize_title_via_claude_cli(
+                claude_opts,
+                user_text=user_text,
+                assistant_text=assistant_text,
+            )
+
+        return _claude_summarizer
+    return None
+
+
 def _build_external_tui_controllers() -> dict[str, Any]:
     return {"process": LocalProcessController()}
 
@@ -5241,6 +5604,7 @@ def _parse_bot_command(inbound: Any, agent: str = "") -> tuple[str, str] | None:
         "status": "status",
         "sessions": "sessions",
         "session": "sessions",
+        "title": "title",
         "model": "model",
         "skills": "skills",
         "commands": "commands",
@@ -5260,6 +5624,7 @@ def _parse_bot_command(inbound: Any, agent: str = "") -> tuple[str, str] | None:
 _WALKCODE_COMMANDS = [
     {"command": "status", "description": "Show current session or runtime status"},
     {"command": "sessions", "description": "List active sessions in this chat"},
+    {"command": "title", "description": "Show or rename the current topic title"},
     {"command": "model", "description": "Show or switch the current session model"},
     {"command": "skills", "description": "Show agent skill support status"},
     {"command": "takeover", "description": "Request takeover for a TUI-origin session"},

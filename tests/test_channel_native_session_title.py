@@ -883,5 +883,914 @@ class TitlePersistenceTests(unittest.TestCase):
             self.assertGreater(restored.title_refreshed_at, 0.0)
 
 
+class RootCardInlineTitleEditTests(unittest.TestCase):
+    def _setup(self, *, channel=None, clock=None):
+        from walkcode.channel_native import AuthorizationStore, InboundEvent, SessionRole
+
+        clock = clock or _Clock()
+        channel = channel or FakeChannelAdapter("fake", _channel_caps())
+        authz = AuthorizationStore()
+        saved = []
+        orchestrator = Orchestrator(
+            sessions=SessionRegistry(now=clock),
+            interactions=InteractionStore(now=clock),
+            outbox=DurableOutbox(now=clock),
+            authz=authz,
+            channels={"fake": channel},
+            transports={"antigravity_acp": FakeAgentTransport("antigravity_acp", _transport_caps())},
+            on_state_changed=lambda: saved.append(True),
+            now=clock,
+        )
+        binding = _binding()
+        binding.health_message_id = binding.root_message_id
+        session = asyncio.run(
+            orchestrator.start_session(binding, "antigravity_acp", "/tmp", _actor())
+        )
+        session.cached_title = "你说 HomePC 怎么休眠"
+        session.title_source = "initial_user_input"
+        return orchestrator, channel, session, clock, saved, InboundEvent, SessionRole
+
+    def test_edit_title_button_only_on_editable_root_status_card(self):
+        orchestrator, channel, session, _, _, _, _ = self._setup()
+        # /status default call omits edit_title
+        self.assertEqual(orchestrator._status_card_actions(session), [])
+        # Root status card includes edit_title
+        actions = orchestrator._status_card_actions(session, include_title_edit=True)
+        self.assertEqual([a["action"] for a in actions], ["edit_title"])
+        # Demoted child status card omits edit_title
+        session.channel_binding.health_message_id = "child-msg-9"
+        self.assertEqual(
+            orchestrator._status_card_actions(session, include_title_edit=True), []
+        )
+
+    def test_inline_edit_save_locks_title_with_zero_new_messages_and_blocks_overwrite(self):
+        orchestrator, channel, session, clock, saved, InboundEvent, _ = self._setup()
+        asyncio.run(orchestrator.refresh_session_status_card(session))
+        edits_before = len(channel.sent_views)
+
+        # 1. Click "✏️ 改标题" -> expands form in place, zero new messages
+        open_ev = InboundEvent(
+            event_id="ev-open",
+            channel_kind="fake",
+            account_id="bot",
+            chat_id="chat-1",
+            thread_id="root-1",
+            message_id="root-1",
+            root_message_id="root-1",
+            sender_id="user-1",
+            sender_display="User One",
+            text="",
+            callback={"token": "", "action": "edit_title", "data": "edit_title", "form": {}},
+        )
+        res = asyncio.run(
+            orchestrator.handle_inbound_event(
+                open_ev, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertTrue(res.accepted)
+        self.assertEqual(res.reason, "title_edit_opened")
+        self.assertTrue(channel.sent_views[-1]["edited"])
+        self.assertTrue(channel.sent_views[-1]["view"].get("editing_title"))
+        self.assertEqual(channel.acknowledged_callback_details[-1]["message"], "✏️ 请在卡片内输入新标题")
+        self.assertTrue(channel.acknowledged_callback_details[-1]["ok"])
+
+        # 2. While editing, ordinary status refresh skips patching so typing isn't wiped
+        count_while_editing = len(channel.sent_views)
+        session.last_progress_event = "tool.started"
+        asyncio.run(orchestrator.refresh_session_status_card(session))
+        self.assertEqual(len(channel.sent_views), count_while_editing)
+
+        # 3. Empty title submission is rejected without closing edit mode
+        empty_ev = InboundEvent(
+            event_id="ev-empty",
+            channel_kind="fake",
+            account_id="bot",
+            chat_id="chat-1",
+            thread_id="root-1",
+            message_id="root-1",
+            root_message_id="root-1",
+            sender_id="user-1",
+            sender_display="User One",
+            text="",
+            callback={"token": "", "action": "save_title", "data": "save_title", "form": {"title": "   "}},
+        )
+        res_empty = asyncio.run(
+            orchestrator.handle_inbound_event(
+                empty_ev, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertFalse(res_empty.accepted)
+        self.assertEqual(res_empty.reason, "empty_title")
+        self.assertFalse(channel.acknowledged_callback_details[-1]["ok"])
+        self.assertEqual(session.cached_title, "你说 HomePC 怎么休眠")
+
+        # 4. Save valid title -> collapses card, updates title, zero new messages
+        save_ev = InboundEvent(
+            event_id="ev-save",
+            channel_kind="fake",
+            account_id="bot",
+            chat_id="chat-1",
+            thread_id="root-1",
+            message_id="root-1",
+            root_message_id="root-1",
+            sender_id="user-1",
+            sender_display="User One",
+            text="",
+            callback={
+                "token": "",
+                "action": "save_title",
+                "data": "save_title",
+                "form": {"title": "HomePC 休眠配置"},
+            },
+        )
+        res_save = asyncio.run(
+            orchestrator.handle_inbound_event(
+                save_ev, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertTrue(res_save.accepted)
+        self.assertEqual(session.cached_title, "HomePC 休眠配置")
+        self.assertEqual(session.title_source, "user_custom")
+        self.assertTrue(channel.sent_views[-1]["edited"])
+        self.assertFalse(channel.sent_views[-1]["view"].get("editing_title"))
+        self.assertEqual(channel.sent_views[-1]["view"]["title"], "HomePC 休眠配置")
+        self.assertEqual(channel.acknowledged_callback_details[-1]["message"], "✅ 标题已更新")
+        self.assertTrue(saved)
+        # Every view after initial was an in-place edit (zero new messages sent)
+        self.assertTrue(all(v.get("edited") for v in channel.sent_views[edits_before:]))
+
+        # 5. Automatic title refreshes (agent_summary / llm_summary) never overwrite user_custom
+        clock.now += 1000.0
+        self.assertFalse(
+            asyncio.run(
+                orchestrator._maybe_refresh_session_title(
+                    session, title="Auto Agent Title", source="agent_summary"
+                )
+            )
+        )
+        self.assertFalse(
+            asyncio.run(
+                orchestrator._maybe_refresh_session_title(
+                    session, title="LLM 精炼标题", source="llm_summary"
+                )
+            )
+        )
+        self.assertEqual(session.cached_title, "HomePC 休眠配置")
+
+    def test_cancel_edit_works_after_restart_and_enforces_authz(self):
+        orchestrator, channel, session, _, _, InboundEvent, _ = self._setup()
+        asyncio.run(orchestrator.refresh_session_status_card(session))
+        # Simulate restart: _title_edit_sessions is empty, fingerprint is cached
+        unauthorized_cancel = InboundEvent(
+            event_id="ev-unauth-cancel",
+            channel_kind="fake",
+            account_id="bot",
+            chat_id="chat-1",
+            thread_id="root-1",
+            message_id="root-1",
+            root_message_id="root-1",
+            sender_id="stranger-9",
+            sender_display="Stranger",
+            text="",
+            callback={
+                "token": "",
+                "action": "cancel_edit_title",
+                "data": "cancel_edit_title",
+                "form": {},
+            },
+        )
+        res_unauth = asyncio.run(
+            orchestrator.handle_inbound_event(
+                unauthorized_cancel, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertFalse(res_unauth.accepted)
+        self.assertFalse(channel.acknowledged_callback_details[-1]["ok"])
+
+        owner_cancel = InboundEvent(
+            event_id="ev-owner-cancel",
+            channel_kind="fake",
+            account_id="bot",
+            chat_id="chat-1",
+            thread_id="root-1",
+            message_id="root-1",
+            root_message_id="root-1",
+            sender_id="user-1",
+            sender_display="User One",
+            text="",
+            callback={
+                "token": "",
+                "action": "cancel_edit_title",
+                "data": "cancel_edit_title",
+                "form": {},
+            },
+        )
+        res_ok = asyncio.run(
+            orchestrator.handle_inbound_event(
+                owner_cancel, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertTrue(res_ok.accepted)
+        self.assertTrue(channel.sent_views[-1]["edited"])
+        self.assertFalse(channel.sent_views[-1]["view"].get("editing_title"))
+        self.assertEqual(channel.acknowledged_callback_details[-1]["message"], "已取消")
+
+    def test_ttl_expiry_resumes_refresh_without_wedging_in_edit_mode(self):
+        from walkcode.channel_native import TITLE_EDIT_TTL_SECONDS
+
+        orchestrator, channel, session, clock, _, InboundEvent, _ = self._setup()
+        asyncio.run(orchestrator.refresh_session_status_card(session))
+        open_ev = InboundEvent(
+            event_id="ev-open-ttl",
+            channel_kind="fake",
+            account_id="bot",
+            chat_id="chat-1",
+            thread_id="root-1",
+            message_id="root-1",
+            root_message_id="root-1",
+            sender_id="user-1",
+            sender_display="User One",
+            text="",
+            callback={"token": "", "action": "edit_title", "data": "edit_title", "form": {}},
+        )
+        asyncio.run(
+            orchestrator.handle_inbound_event(
+                open_ev, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertTrue(channel.sent_views[-1]["view"].get("editing_title"))
+        # Advance clock past TTL; ordinary refresh must repaint normal card even
+        # though the normal view is identical to pre-edit!
+        clock.now += TITLE_EDIT_TTL_SECONDS + 1.0
+        asyncio.run(orchestrator.refresh_session_status_card(session))
+        self.assertFalse(channel.sent_views[-1]["view"].get("editing_title"))
+
+    def test_permanent_root_patch_failure_rolls_back_and_does_not_demote(self):
+        channel = _PermanentEditFailureChannel("fake", _channel_caps())
+        orchestrator, _, session, _, _, _, _ = self._setup(channel=channel)
+        session.status = "stopped"  # stopped session must also be resolvable
+
+        ok, reason, msg = asyncio.run(
+            orchestrator.set_user_custom_title(session, "新标题")
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "root_card_uneditable")
+        self.assertIn("根卡片", msg)
+        # Rolled back cleanly, and zero child cards sent
+        self.assertEqual(session.cached_title, "你说 HomePC 怎么休眠")
+        self.assertEqual(session.title_source, "initial_user_input")
+        self.assertEqual(channel.sends, 0)
+        self.assertEqual(session.channel_binding.health_message_id, "root-1")
+
+
+class AutoTitleAndSilentCommandTests(unittest.TestCase):
+    def test_session_title_event_updates_without_sealing_tool_burst_or_progress(self):
+        clock = _Clock()
+        channel = FakeChannelAdapter("fake", _channel_caps())
+        transport = FakeAgentTransport(
+            "antigravity_acp",
+            _transport_caps(),
+            scripted_events=[
+                AgentEvent(AgentEventType.TOOL_STARTED, {"tool_id": "t1", "tool_name": "read_file", "summary": "a.py"}),
+                AgentEvent(AgentEventType.SESSION_TITLE, {"title": "HomePC 休眠配置"}),
+                AgentEvent(AgentEventType.TOOL_COMPLETED, {"tool_id": "t1", "tool_name": "read_file", "summary": "a.py"}),
+                AgentEvent(AgentEventType.TURN_COMPLETED, {"message": "搞定了"}),
+            ],
+        )
+        saved = []
+        orchestrator = Orchestrator(
+            sessions=SessionRegistry(now=clock),
+            interactions=InteractionStore(now=clock),
+            outbox=DurableOutbox(now=clock),
+            channels={"fake": channel},
+            transports={"antigravity_acp": transport},
+            on_state_changed=lambda: saved.append(True),
+            now=clock,
+        )
+        binding = _binding()
+        binding.health_message_id = binding.root_message_id
+        session = asyncio.run(
+            orchestrator.start_session(binding, "antigravity_acp", "/tmp", _actor())
+        )
+        session.cached_title = "你说 HomePC 的话怎么休眠"
+        session.title_source = "initial_user_input"
+        asyncio.run(
+            orchestrator.submit_user_input(
+                session.session_id,
+                TurnInput(text="你说 HomePC 的话怎么休眠"),
+                actor=_actor(),
+                generation=session.generation,
+            )
+        )
+        self.assertEqual(session.cached_title, "HomePC 休眠配置")
+        self.assertEqual(session.title_source, "agent_summary")
+        self.assertTrue(saved)
+        # Tool burst was NOT split by SESSION_TITLE (only 1 non-edited tool_progress card sent)
+        tool_sends = [
+            v for v in channel.sent_views
+            if v["view"].get("type") == "tool_progress" and not v.get("edited")
+        ]
+        self.assertEqual(len(tool_sends), 1)
+        # Never posted a literal session.title debug bubble
+        self.assertFalse(
+            any(v["view"].get("type") == "unknown_event" for v in channel.sent_views)
+        )
+
+    def test_async_llm_summarizer_refines_once_and_respects_user_custom_race(self):
+        async def _run():
+            clock = _Clock()
+            channel = FakeChannelAdapter("fake", _channel_caps())
+            calls = []
+            gate = asyncio.Event()
+
+            async def _summarizer(*, user_text: str = "", assistant_text: str = "") -> str:
+                calls.append((user_text, assistant_text))
+                await gate.wait()
+                return "企查查盈利分析"
+
+            transport = FakeAgentTransport(
+                "antigravity_acp",
+                _transport_caps(),
+                scripted_events=[AgentEvent(AgentEventType.TURN_COMPLETED, {"message": "分析完毕"})],
+            )
+            saved = []
+            orchestrator = Orchestrator(
+                sessions=SessionRegistry(now=clock),
+                interactions=InteractionStore(now=clock),
+                outbox=DurableOutbox(now=clock),
+                channels={"fake": channel},
+                transports={"antigravity_acp": transport},
+                on_state_changed=lambda: saved.append(True),
+                title_summarizer=_summarizer,
+                now=clock,
+            )
+            binding = _binding()
+            binding.health_message_id = binding.root_message_id
+            session = await orchestrator.start_session(binding, "antigravity_acp", "/tmp", _actor())
+            session.cached_title = "深挖企查查的盈利模式是怎么做的"
+            session.title_source = "initial_user_input"
+
+            await orchestrator.submit_user_input(
+                session.session_id,
+                TurnInput(text="深挖企查查的盈利模式是怎么做的"),
+                actor=_actor(),
+                generation=session.generation,
+            )
+            self.assertEqual(len(orchestrator._title_summary_tasks), 1)
+            gate.set()
+            await asyncio.gather(*list(orchestrator._title_summary_tasks))
+            self.assertEqual(session.cached_title, "企查查盈利分析")
+            self.assertEqual(session.title_source, "llm_summary")
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(saved)
+
+            # Second turn does NOT re-invoke summarizer
+            self.assertIsNone(
+                orchestrator.schedule_llm_title_summary(session, assistant_text="又聊了一轮")
+            )
+            self.assertEqual(len(calls), 1)
+
+            # Race test: user sets custom title while LLM summarizer is in flight ->
+            # late llm_summary must NOT overwrite user_custom!
+            gate2 = asyncio.Event()
+
+            async def _slow_summarizer(*, user_text: str = "", assistant_text: str = "") -> str:
+                await gate2.wait()
+                return "迟到的模型总结"
+
+            orchestrator.title_summarizer = _slow_summarizer
+            binding2 = ChannelBinding(
+                channel_kind="fake",
+                account_id="bot",
+                chat_id="chat-1",
+                thread_id="topic-2",
+                root_message_id="root-2",
+                health_message_id="root-2",
+                capabilities={"status_card": True},
+            )
+            session2 = await orchestrator.start_session(binding2, "antigravity_acp", "/tmp", _actor())
+            session2.cached_title = "初始长标题"
+            session2.title_source = "initial_user_input"
+            task2 = orchestrator.schedule_llm_title_summary(session2, assistant_text="回答")
+            self.assertIsNotNone(task2)
+            ok, _, _ = await orchestrator.set_user_custom_title(session2, "手动锁定标题")
+            self.assertTrue(ok)
+            gate2.set()
+            await task2
+            self.assertEqual(session2.cached_title, "手动锁定标题")
+            self.assertEqual(session2.title_source, "user_custom")
+
+        asyncio.run(_run())
+
+    def test_http_title_summarizer_against_local_loopback_server(self):
+        import http.server
+        import json
+        import threading
+        from walkcode.channel_native_runtime import _summarize_title_via_http
+
+        received = {}
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                received["path"] = self.path
+                received["auth"] = self.headers.get("Authorization")
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                received["body"] = json.loads(self.rfile.read(length).decode("utf-8"))
+                resp = json.dumps(
+                    {"choices": [{"message": {"content": "「HomePC 远程休眠」。"}}]}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(resp)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            title = asyncio.run(
+                _summarize_title_via_http(
+                    f"http://127.0.0.1:{port}/v1",
+                    "sk-test-secret",
+                    "gpt-4o-mini",
+                    user_text="你说 HomePC 的话怎么配无操作自动休眠",
+                    assistant_text="已配置好 systemd 休眠",
+                )
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        self.assertEqual(received["path"], "/v1/chat/completions")
+        self.assertEqual(received["auth"], "Bearer sk-test-secret")
+        self.assertEqual(received["body"]["model"], "gpt-4o-mini")
+        self.assertEqual(title, "HomePC 远程休眠")
+
+    def test_silent_title_command_patches_root_without_reply_bubble(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _TitleLarkApi()
+            cfg = ChannelNativeConfig.from_env(
+                {
+                    "WALKCODE_CHANNEL": "lark",
+                    "LARK_APP_ID": "cli_x",
+                    "LARK_APP_SECRET": "s",
+                    "WALKCODE_AGENT": "claude",
+                    "LARK_ALLOWED_CHAT_IDS": "oc_123",
+                    "LARK_ALLOWED_OPEN_IDS": "ou_owner",
+                    "WALKCODE_STATE_PATH": str(Path(tmp) / "state.json"),
+                    "WALKCODE_CWD": tmp,
+                }
+            )
+            runtime = ChannelNativeRuntime.from_config(
+                cfg,
+                lark_api=api,
+                transports={
+                    "claude_headless": FakeAgentTransport("claude_headless", _transport_caps())
+                },
+            )
+            asyncio.run(
+                runtime.process_tui_hook(
+                    hook_type="UserPromptSubmit",
+                    agent="claude",
+                    payload={"session_id": "claude-cmd-1", "cwd": tmp, "prompt": "原始冗长标题"},
+                )
+            )
+            session = _only_session(runtime)
+            root_id = session.channel_binding.root_message_id
+            # Mark stopped to verify /title works on stopped threads too
+            session.status = "stopped"
+            api.calls.clear()
+
+            payload = {
+                "header": {"event_id": "evt-title-1", "event_type": "im.message.receive_v1"},
+                "event": {
+                    "sender": {"sender_id": {"open_id": "ou_owner"}, "sender_type": "user"},
+                    "message": {
+                        "message_id": "om_cmd_1",
+                        "root_id": root_id,
+                        "chat_id": "oc_123",
+                        "message_type": "text",
+                        "content": '{"text": "/title 精简新标题"}',
+                    },
+                },
+            }
+            res = asyncio.run(runtime.process_channel_event(payload))
+            self.assertTrue(res.accepted)
+            self.assertEqual(res.reason, "title_updated")
+            self.assertEqual(session.cached_title, "精简新标题")
+            self.assertEqual(session.title_source, "user_custom")
+            methods = [m for m, _ in api.calls]
+            self.assertIn("editCard", methods)
+            # Zero text reply bubbles! Only editCard + reaction
+            self.assertNotIn("sendMessage", methods)
+            self.assertNotIn("sendCard", methods)
+            self.assertIn("reactMessage", methods)
+
+    def test_claude_print_process_excluded_from_tui_hooks(self):
+        from walkcode.channel_native.process_control import (
+            _command_is_claude_print_process,
+            _command_is_claude_tui_process,
+        )
+        from walkcode.channel_native.tui_hooks import _tui_hook_is_walkcode_headless_transport
+
+        cmd = "claude -p --model haiku --no-session-persistence --output-format text hello"
+        self.assertTrue(_command_is_claude_print_process(cmd))
+        self.assertFalse(_command_is_claude_tui_process(cmd))
+        self.assertTrue(
+            _tui_hook_is_walkcode_headless_transport(
+                "claude_headless", {"_walkcode_hook_process_tree": [cmd]}
+            )
+        )
+
+    def test_title_summary_config_validation(self):
+        from walkcode.channel_native import ChannelConfigError
+
+        base = {
+            "WALKCODE_CHANNEL": "lark",
+            "LARK_APP_ID": "cli_x",
+            "LARK_APP_SECRET": "s",
+            "WALKCODE_AGENT": "antigravity",
+        }
+        cfg = ChannelNativeConfig.from_env(base)
+        self.assertEqual(cfg.title_summary, "auto")
+        with self.assertRaises(ChannelConfigError):
+            ChannelNativeConfig.from_env({**base, "WALKCODE_TITLE_SUMMARY": "bogus"})
+        with self.assertRaises(ChannelConfigError):
+            ChannelNativeConfig.from_env({**base, "WALKCODE_TITLE_SUMMARY": "http"})
+        with self.assertRaises(ChannelConfigError):
+            ChannelNativeConfig.from_env({**base, "WALKCODE_TITLE_SUMMARY": "claude"})
+        with self.assertRaises(ChannelConfigError):
+            ChannelNativeConfig.from_env(
+                {**base, "WALKCODE_TITLE_LLM_URL": "https://api.example.com/v1"}
+            )
+        valid_http = ChannelNativeConfig.from_env(
+            {
+                **base,
+                "WALKCODE_TITLE_SUMMARY": "http",
+                "WALKCODE_TITLE_LLM_URL": "https://api.example.com/v1",
+                "WALKCODE_TITLE_LLM_MODEL": "gpt-4o-mini",
+            }
+        )
+        self.assertEqual(valid_http.title_llm_model, "gpt-4o-mini")
+
+    def test_codex_thread_name_updated_yields_session_title_without_splitting_deltas(self):
+        client = _RealProtocolCodexClient(
+            [
+                _codex_delta("第一段"),
+                {"method": "thread/name/updated", "params": {"threadId": "thread-1", "threadName": "Codex 精炼标题"}},
+                _codex_delta("第二段"),
+                _CODEX_TURN_COMPLETED,
+            ]
+        )
+        transport = CodexAppServerTransport(client=client)
+        clock = _Clock()
+        channel = FakeChannelAdapter("fake", _channel_caps())
+        orchestrator = Orchestrator(
+            sessions=SessionRegistry(now=clock),
+            interactions=InteractionStore(now=clock),
+            outbox=DurableOutbox(now=clock),
+            channels={"fake": channel},
+            transports={"codex_app_server": transport},
+            now=clock,
+        )
+        binding = _binding()
+        binding.health_message_id = binding.root_message_id
+        session = asyncio.run(
+            orchestrator.start_session(binding, "codex_app_server", "/tmp", _actor())
+        )
+        session.cached_title = "初始问题"
+        session.title_source = "initial_user_input"
+        asyncio.run(
+            orchestrator.submit_user_input(
+                session.session_id,
+                TurnInput(text="初始问题"),
+                actor=_actor(),
+                generation=session.generation,
+            )
+        )
+        self.assertEqual(session.cached_title, "Codex 精炼标题")
+        self.assertEqual(session.title_source, "agent_summary")
+        delta_views = [v["view"]["text"] for v in channel.sent_views if v["view"].get("type") == "turn_delta"]
+        self.assertEqual(delta_views, ["第一段第二段"])
+
+    def test_lark_live_caller_ack_callback_supports_custom_toast_and_error(self):
+        from walkcode.channel_native.lark_live import AckRegistry, LarkLiveCaller
+
+        registry = AckRegistry()
+        caller = LarkLiveCaller(lambda op: {}, ack_registry=registry)
+
+        fut_ok = registry.register("ev-ok")
+        asyncio.run(
+            caller("ackCallback", {"event_id": "lark:ev-ok", "message": "✅ 标题已更新", "ok": True})
+        )
+        self.assertEqual(
+            fut_ok.result(timeout=1.0),
+            {"toast": {"type": "success", "content": "✅ 标题已更新"}},
+        )
+
+        fut_err = registry.register("ev-err")
+        asyncio.run(
+            caller("ackCallback", {"event_id": "lark:ev-err", "message": "⚠️ 标题不能为空", "ok": False})
+        )
+        self.assertEqual(
+            fut_err.result(timeout=1.0),
+            {"toast": {"type": "error", "content": "⚠️ 标题不能为空"}},
+        )
+
+    def test_antigravity_acp_session_info_update_emits_session_title(self):
+        from walkcode.channel_native.antigravity_transport import AntigravityAcpTransport
+
+        class _FakeAcpClient:
+            def __init__(self):
+                self._queue = asyncio.Queue()
+                self._queue.put_nowait(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "conv-1",
+                            "update": {
+                                "sessionUpdate": "session_info_update",
+                                "title": "WalkCode 标题优化",
+                            },
+                        },
+                    }
+                )
+                self._queue.put_nowait(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "conv-1",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": "完成"},
+                            },
+                        },
+                    }
+                )
+
+            def queue_for(self, conv_id):
+                return self._queue
+
+            def set_session_message_callback(self, cb):
+                pass
+
+            async def start_request(self, method, params):
+                fut = asyncio.get_running_loop().create_future()
+                fut.set_result({"result": {"stopReason": "end_turn"}})
+                return 1, fut
+
+            async def request(self, method, params, **kwargs):
+                if method == "session/new":
+                    return {"sessionId": "conv-1"}
+                return {}
+
+        async def _run():
+            transport = AntigravityAcpTransport(client=_FakeAcpClient())
+            from walkcode.channel_native import LaunchSpec
+
+            handle = await transport.launch(LaunchSpec(cwd="/tmp", session_id="s1"))
+            await transport.submit_turn(handle, TurnInput(text="hi"), idempotency_key="k1")
+            events = []
+            async for ev in await transport.events(handle):
+                events.append(ev)
+                if ev.type == AgentEventType.TURN_COMPLETED:
+                    break
+            return events
+
+        events = asyncio.run(_run())
+        title_events = [e for e in events if e.type == AgentEventType.SESSION_TITLE]
+        self.assertEqual(len(title_events), 1)
+        self.assertEqual(title_events[0].payload["title"], "WalkCode 标题优化")
+
+    def test_antigravity_tui_stop_pulls_cascade_summary_from_local_rpc(self):
+        from walkcode.channel_native.antigravity_local_rpc import (
+            AntigravityCascadeState,
+            AntigravityLocalRpcEndpoint,
+        )
+
+        class _FakeAgyRpc:
+            async def ainspect_cascade(self, cascade_id: str, **kwargs):
+                return AntigravityCascadeState(
+                    endpoint=AntigravityLocalRpcEndpoint(pid=123, http_port=9999, csrf_token="tok"),
+                    cascade_id=cascade_id,
+                    status="CASCADE_RUN_STATUS_IDLE",
+                    step_count=4,
+                    summary="HomePC 休眠排查",
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _TitleLarkApi()
+            cfg = ChannelNativeConfig.from_env(
+                {
+                    "WALKCODE_CHANNEL": "lark",
+                    "LARK_APP_ID": "cli_x",
+                    "LARK_APP_SECRET": "s",
+                    "WALKCODE_AGENT": "antigravity",
+                    "LARK_ALLOWED_CHAT_IDS": "oc_123",
+                    "WALKCODE_STATE_PATH": str(Path(tmp) / "state.json"),
+                    "WALKCODE_CWD": tmp,
+                }
+            )
+            runtime = ChannelNativeRuntime.from_config(
+                cfg,
+                lark_api=api,
+                transports={
+                    "antigravity_acp": FakeAgentTransport("antigravity_acp", _transport_caps())
+                },
+                antigravity_local_rpc_client=_FakeAgyRpc(),
+            )
+            asyncio.run(
+                runtime.process_tui_hook(
+                    hook_type="UserPromptSubmit",
+                    agent="antigravity",
+                    payload={
+                        "session_id": "12345678-1234-1234-1234-123456789abc",
+                        "cwd": tmp,
+                        "prompt": "你说 HomePC 怎么配休眠啊",
+                    },
+                )
+            )
+            session = _only_session(runtime)
+            self.assertEqual(session.cached_title, "你说 HomePC 怎么配休眠啊")
+            asyncio.run(
+                runtime.process_tui_hook(
+                    hook_type="Stop",
+                    agent="antigravity",
+                    payload={
+                        "session_id": "12345678-1234-1234-1234-123456789abc",
+                        "cwd": tmp,
+                        "last_assistant_message": "搞定了",
+                    },
+                )
+            )
+            self.assertEqual(session.cached_title, "HomePC 休眠排查")
+            self.assertEqual(session.title_source, "agent_summary")
+
+    def test_title_command_edge_cases_and_custom_title_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _TitleLarkApi()
+            cfg = ChannelNativeConfig.from_env(
+                {
+                    "WALKCODE_CHANNEL": "lark",
+                    "LARK_APP_ID": "cli_x",
+                    "LARK_APP_SECRET": "s",
+                    "WALKCODE_AGENT": "claude",
+                    "LARK_ALLOWED_CHAT_IDS": "oc_123",
+                    "LARK_ALLOWED_OPEN_IDS": "ou_owner",
+                    "WALKCODE_STATE_PATH": str(Path(tmp) / "state.json"),
+                    "WALKCODE_CWD": tmp,
+                }
+            )
+            runtime = ChannelNativeRuntime.from_config(
+                cfg,
+                lark_api=api,
+                transports={
+                    "claude_headless": FakeAgentTransport("claude_headless", _transport_caps())
+                },
+            )
+            # 1. /title outside any thread -> NOT_FOUND with hint reply
+            outside = {
+                "header": {"event_id": "evt-out", "event_type": "im.message.receive_v1"},
+                "event": {
+                    "sender": {"sender_id": {"open_id": "ou_owner"}, "sender_type": "user"},
+                    "message": {
+                        "message_id": "om_out",
+                        "chat_id": "oc_123",
+                        "message_type": "text",
+                        "content": '{"text": "/title 外部标题"}',
+                    },
+                },
+            }
+            res_out = asyncio.run(runtime.process_channel_event(outside))
+            self.assertFalse(res_out.accepted)
+            self.assertEqual(api.calls[-1][0], "sendMessage")
+
+            # Create a session thread
+            asyncio.run(
+                runtime.process_tui_hook(
+                    hook_type="UserPromptSubmit",
+                    agent="claude",
+                    payload={"session_id": "claude-edge-1", "cwd": tmp, "prompt": "原始标题"},
+                )
+            )
+            session = _only_session(runtime)
+            root_id = session.channel_binding.root_message_id
+            api.calls.clear()
+
+            # 2. /title with no args -> replies with current title
+            show = {
+                "header": {"event_id": "evt-show", "event_type": "im.message.receive_v1"},
+                "event": {
+                    "sender": {"sender_id": {"open_id": "ou_owner"}, "sender_type": "user"},
+                    "message": {
+                        "message_id": "om_show",
+                        "root_id": root_id,
+                        "chat_id": "oc_123",
+                        "message_type": "text",
+                        "content": '{"text": "/title"}',
+                    },
+                },
+            }
+            res_show = asyncio.run(runtime.process_channel_event(show))
+            self.assertTrue(res_show.accepted)
+            self.assertIn("原始标题", api.calls[-1][1]["text"])
+
+            # 3. /title <new> -> persists user_custom across reload and resists auto refresh
+            rename = {
+                "header": {"event_id": "evt-ren", "event_type": "im.message.receive_v1"},
+                "event": {
+                    "sender": {"sender_id": {"open_id": "ou_owner"}, "sender_type": "user"},
+                    "message": {
+                        "message_id": "om_ren",
+                        "root_id": root_id,
+                        "chat_id": "oc_123",
+                        "message_type": "text",
+                        "content": '{"text": "/title 持久化锁定标题"}',
+                    },
+                },
+            }
+            self.assertTrue(asyncio.run(runtime.process_channel_event(rename)).accepted)
+            reloaded = JsonFileStateStore(str(Path(tmp) / "state.json")).load().sessions.get(session.session_id)
+            self.assertEqual(reloaded.cached_title, "持久化锁定标题")
+            self.assertEqual(reloaded.title_source, "user_custom")
+
+    def test_http_url_query_preservation_redirect_refusal_and_repr_secret_hiding(self):
+        from walkcode.channel_native_runtime import (
+            _build_title_summarizer,
+            _scrub_secret_from_text,
+            _title_chat_completions_url,
+        )
+
+        self.assertEqual(
+            _title_chat_completions_url("https://example.openai.azure.com/openai/deployments/m?api-version=2024-06-01"),
+            "https://example.openai.azure.com/openai/deployments/m/chat/completions?api-version=2024-06-01",
+        )
+        self.assertEqual(
+            _title_chat_completions_url("https://api.example.com/v1/chat/completions"),
+            "https://api.example.com/v1/chat/completions",
+        )
+        scrubbed = _scrub_secret_from_text(
+            "HTTPError key=sk-secret-999 at https://u:pw@host/v1?api-key=abc",
+            api_key="sk-secret-999",
+            url="https://u:pw@host/v1?api-key=abc",
+        )
+        self.assertNotIn("sk-secret-999", scrubbed)
+        self.assertNotIn("pw", scrubbed)
+        self.assertNotIn("api-key=abc", scrubbed)
+
+        cfg = ChannelNativeConfig.from_env(
+            {
+                "WALKCODE_CHANNEL": "lark",
+                "LARK_APP_ID": "cli_x",
+                "LARK_APP_SECRET": "s",
+                "WALKCODE_AGENT": "claude",
+                "WALKCODE_TITLE_SUMMARY": "off",
+                "WALKCODE_TITLE_LLM_URL": "https://api.example.com/v1",
+                "WALKCODE_TITLE_LLM_API_KEY": "sk-super-secret",
+            }
+        )
+        self.assertNotIn("sk-super-secret", repr(cfg))
+        self.assertIsNone(_build_title_summarizer(cfg))
+
+        claude_cfg = ChannelNativeConfig.from_env(
+            {
+                "WALKCODE_CHANNEL": "lark",
+                "LARK_APP_ID": "cli_x",
+                "LARK_APP_SECRET": "s",
+                "WALKCODE_AGENT": "claude",
+                "WALKCODE_TITLE_SUMMARY": "claude",
+            }
+        )
+        self.assertIsNone(_build_title_summarizer(claude_cfg, custom_transports=True))
+        self.assertIsNotNone(_build_title_summarizer(claude_cfg, custom_transports=False))
+
+    def test_root_demotion_omits_edit_title_on_fallback_child_card(self):
+        clock = _Clock()
+        channel = _PermanentEditFailureChannel("fake", _channel_caps())
+        orchestrator = Orchestrator(
+            sessions=SessionRegistry(now=clock),
+            interactions=InteractionStore(now=clock),
+            outbox=DurableOutbox(now=clock),
+            channels={"fake": channel},
+            transports={"antigravity_acp": FakeAgentTransport("antigravity_acp", _transport_caps())},
+            now=clock,
+        )
+        binding = _binding()
+        binding.health_message_id = binding.root_message_id
+        session = asyncio.run(
+            orchestrator.start_session(binding, "antigravity_acp", "/tmp", _actor())
+        )
+        asyncio.run(orchestrator.refresh_session_status_card(session))
+        self.assertEqual(channel.sends, 1)
+        child_actions = [a.get("action") for a in channel.sent_views[-1]["view"].get("actions", [])]
+        self.assertNotIn("edit_title", child_actions)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -217,15 +217,23 @@ class LarkChannelAdapter:
         result = await self.api.call("editCard", payload)
         return bool(result.get("ok", True))
 
-    async def ack_callback(self, inbound: InboundEvent) -> None:
-        await self.api.call(
-            "ackCallback",
-            {
-                "event_id": inbound.event_id,
-                "message_id": inbound.message_id,
-                "token": str((inbound.callback or {}).get("token", "")),
-            },
-        )
+    async def ack_callback(
+        self,
+        inbound: InboundEvent,
+        *,
+        message: str = "",
+        ok: bool = True,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "event_id": inbound.event_id,
+            "message_id": inbound.message_id,
+            "token": str((inbound.callback or {}).get("token", "")),
+        }
+        if message:
+            payload["message"] = message
+        if not ok:
+            payload["ok"] = False
+        await self.api.call("ackCallback", payload)
 
     async def download_attachment(self, attachment: AttachmentRef) -> AttachmentRef:
         resource_type = "image" if attachment.mime.startswith("image/") else "file"

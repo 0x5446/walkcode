@@ -97,14 +97,17 @@ _TURN_REPLAY_WATERMARK_TOLERANCE_SECONDS = 0.5
 
 # 会话标题：来源分级 + 同级刷新节流。
 #
-# 话题根卡片显示的就是这个标题。四条产生路径（claude TUI hook、codex TUI
-# hook、codex app-server 事件流、claude headless 事件流）都汇到
-# Orchestrator._maybe_refresh_session_title，用 rank 决定谁能盖谁：
+# 话题根卡片显示的就是这个标题。所有产生路径（claude/codex/agy TUI hook、
+# 结构化事件流、agent 原生标题事件、异步小模型精炼、用户手动改名）都汇到
+# Orchestrator._maybe_refresh_session_title / set_user_custom_title，用 rank
+# 决定谁能盖谁：
 #
 #   tui_hook            观测会话建根时的 uuid 占位，最弱，任何真素材都该盖掉
 #   turn_digest         最近一条助手消息的截断，没抓到用户首问时的兜底
 #   initial_user_input  用户原话，比助手消息更接近"这个会话在干嘛"
-#   llm_summary         预留给小模型精炼（当前生成器还不产出这一档）
+#   agent_summary       agent 原生自动标题（Antigravity session_info_update/RPC summary、Codex thread/name/updated）
+#   llm_summary         可选小模型精炼短标题（4~12 字，与对话同语言）
+#   user_custom         用户通过根卡片「✏️ 改标题」或 /title 手动设定的标题，最高级，永不自动覆盖
 #
 # 升级（rank 变大）立刻生效，"首轮必刷"就是靠它，不受节流约束；同级覆盖才
 # 走节流，避免每个回合都为标题改动 patch 一次卡片。
@@ -113,7 +116,9 @@ SESSION_TITLE_SOURCE_RANKS: dict[str, int] = {
     "tui_hook": 1,
     "turn_digest": 2,
     "initial_user_input": 3,
-    "llm_summary": 4,
+    "agent_summary": 4,
+    "llm_summary": 5,
+    "user_custom": 6,
 }
 SESSION_TITLE_REFRESH_INTERVAL_SECONDS = 120.0
 SESSION_TITLE_MAX_CHARS = 40
@@ -124,10 +129,12 @@ SESSION_TITLE_MATERIAL_CHARS = 1000
 # 但根消息被撤回/删除/超出编辑窗口时每个事件都重试一遍只会烧配额——用户看着
 # 一张永不更新的状态卡，比看到一个标题过时的根更糟。永久错误不占预算，直接降级。
 ROOT_CARD_EDIT_RETRY_BUDGET = 3
-# 同级可以再刷新的来源（滚动型）。initial_user_input 不在其中：话题根标题锁在
-# 用户的第一个问题上，不跟着后续追问漂移——频道主动发起那条路径也是这个语义
-# （建根卡片时取首行，之后不再改）。
-SESSION_TITLE_ROLLING_SOURCES = frozenset({"turn_digest", "llm_summary"})
+# 同级可以再刷新的来源（滚动型）。initial_user_input 和 user_custom 不在其中：
+# 话题根标题锁在用户首问或手动标题上，不跟着后续追问漂移。
+SESSION_TITLE_ROLLING_SOURCES = frozenset({"turn_digest", "agent_summary", "llm_summary"})
+# 根卡片原地编辑标题模式的最大停留时长，避免用户点开后直接离开导致状态卡永远暂停刷新。
+TITLE_EDIT_TTL_SECONDS = 300.0
+_TITLE_CALLBACK_ACTIONS = frozenset({"edit_title", "save_title", "cancel_edit_title"})
 
 
 def _session_title_source_rank(source: str) -> int:
@@ -266,7 +273,13 @@ class ChannelAdapter(Protocol):
 
     async def edit_view(self, binding: ChannelBinding, message_id: str, view_model: dict[str, Any]) -> bool: ...
 
-    async def ack_callback(self, inbound: InboundEvent) -> None: ...
+    async def ack_callback(
+        self,
+        inbound: InboundEvent,
+        *,
+        message: str = "",
+        ok: bool = True,
+    ) -> None: ...
 
     async def download_attachment(self, attachment: AttachmentRef) -> AttachmentRef: ...
 
@@ -469,6 +482,7 @@ class Orchestrator:
         external_tui_rpc_submitter: Callable[..., Any] | None = None,
         external_tui_rpc_callback_handler: Callable[..., Any] | None = None,
         external_tui_cowrite_enabled: Callable[[Session], bool] | None = None,
+        title_summarizer: Callable[..., Any] | None = None,
     ):
         self.sessions = sessions
         self.interactions = interactions
@@ -492,6 +506,7 @@ class Orchestrator:
         self.external_tui_rpc_submitter = external_tui_rpc_submitter
         self.external_tui_rpc_callback_handler = external_tui_rpc_callback_handler
         self.external_tui_cowrite_enabled = external_tui_cowrite_enabled
+        self.title_summarizer = title_summarizer
         self._background_event_drains: set[asyncio.Task] = set()
         # handle_id -> live drain task: the headless event stream is now
         # session-level (spans turns), so a submit into a handle that already
@@ -514,6 +529,15 @@ class Orchestrator:
         # thousands of no-op card patches per day).
         # session_id -> (status card message_id, view fingerprint)
         self._status_card_fingerprints: dict[str, tuple[str, str]] = {}
+        # Root status cards currently expanded into inline title-edit form
+        # (session_id -> deadline). Ordinary status refreshes skip patching
+        # while active so user typing is never wiped out mid-input.
+        self._title_edit_sessions: dict[str, float] = {}
+        # Per-session guard and task tracking for async LLM short-title
+        # generation so each session attempts summarization at most once.
+        self._title_summary_attempted: set[str] = set()
+        self._title_summary_tasks: set[asyncio.Task[Any]] = set()
+        self._session_first_prompts: dict[str, str] = {}
         for transport in self.transports.values():
             register_activity = getattr(transport, "set_activity_callback", None)
             if callable(register_activity):
@@ -728,6 +752,10 @@ class Orchestrator:
         # （不是提交时刻——否则快速连发的第二条会被时效守卫误判），无时间
         # 戳的输入退化为本机当前时间。与登记时同值落章（R3 issue#4）。
         session.last_user_input_at = max(session.last_user_input_at, stamp_value)
+        if turn.text and session.session_id not in self._session_first_prompts:
+            self._session_first_prompts[session.session_id] = str(turn.text)[
+                :SESSION_TITLE_MATERIAL_CHARS
+            ]
         # "Got it, on it" reaction on the user's message — the status card
         # says the turn started, but the emoji is the at-a-glance receipt.
         await self._react_ack(session, ack_message_id)
@@ -1640,58 +1668,289 @@ class Orchestrator:
         *,
         user_text: str = "",
         assistant_text: str = "",
+        title: str = "",
+        source: str = "",
     ) -> bool:
-        """Single entry point for session-title updates; True if it changed.
+        """Single entry point for automatic session-title updates; True if changed.
 
-        Every path that ends a turn funnels through here — TUI hooks for the
-        two CLIs, the event stream for the two structured transports — so the
-        rank and throttle rules live in one place instead of being re-derived
-        per transport. Callers refresh the status card right after; the card's
-        fingerprint check swallows the no-op when the title is unchanged.
-
-        Async on purpose even though the current generator is pure: the LLM
-        version replaces compose_session_title with an awaited call and no
-        call site has to change.
+        Every path that produces an automatic title funnels through here — TUI
+        hooks, structured turn completions, native agent title events
+        (``agent_summary``), and optional async LLM summarization
+        (``llm_summary``) — so the rank and throttle rules live in one place.
+        Explicit user renames go through ``set_user_custom_title`` (rank 6) and
+        are never overwritten by this method.
         """
-        title, source = compose_session_title(
-            user_text=user_text, assistant_text=assistant_text
-        )
-        if not title:
+        if title and source:
+            resolved_title = _clean_session_title(title)
+            resolved_source = str(source)
+        else:
+            resolved_title, resolved_source = compose_session_title(
+                user_text=user_text, assistant_text=assistant_text
+            )
+        if not resolved_title:
             return False
-        new_rank = _session_title_source_rank(source)
+        new_rank = _session_title_source_rank(resolved_source)
         current_rank = _session_title_source_rank(session.title_source)
         if new_rank < current_rank:
-            # A weaker source never overwrites a stronger one. This is what
-            # keeps a codex takeover/handback from repainting an LLM title
-            # with the raw first prompt every time ownership flips.
+            # A weaker source never overwrites a stronger one (in particular,
+            # nothing automatic can ever overwrite a user_custom title).
             return False
         now = self._now()
         if new_rank == current_rank:
-            if source not in SESSION_TITLE_ROLLING_SOURCES:
+            if resolved_source not in SESSION_TITLE_ROLLING_SOURCES:
                 # One-shot source already spent: the first prompt stays the
                 # title, later prompts in the same session do not repaint it.
                 return False
-            if title == session.cached_title:
+            if resolved_title == session.cached_title:
                 return False
             if now - session.title_refreshed_at < SESSION_TITLE_REFRESH_INTERVAL_SECONDS:
                 return False
-        session.cached_title = title
-        session.title_source = source
+        session.cached_title = resolved_title
+        session.title_source = resolved_source
         session.title_refreshed_at = now
         return True
 
-    async def refresh_session_status_card(self, session: Session) -> None:
+    def _is_title_editing(self, session_id: str) -> bool:
+        deadline = self._title_edit_sessions.get(session_id)
+        if deadline is None:
+            return False
+        if self._now() >= deadline:
+            self._title_edit_sessions.pop(session_id, None)
+            return False
+        return True
+
+    @staticmethod
+    def _session_has_editable_root_card(session: Session) -> bool:
+        binding = session.channel_binding
+        return bool(
+            binding is not None
+            and binding.capabilities.get("status_card")
+            and binding.root_message_id
+            and binding.health_message_id == binding.root_message_id
+        )
+
+    def _build_status_card_view(
+        self,
+        session: Session,
+        *,
+        include_title_edit: bool = True,
+        editing_title: bool = False,
+    ) -> dict[str, Any]:
+        health = self.check_session_health(session.session_id, progress_timeout=0)
+        view = dict(health.view_model)
+        view["actions"] = self._status_card_actions(
+            session, include_title_edit=include_title_edit
+        )
+        if editing_title:
+            view["editing_title"] = True
+        return view
+
+    async def _patch_root_status_card_in_place(
+        self,
+        session: Session,
+        *,
+        editing_title: bool = False,
+    ) -> tuple[bool, str]:
+        """Patch the session's root status card in place without demotion.
+
+        Unlike ``refresh_session_status_card``, a failure here NEVER clears
+        ``health_message_id`` and NEVER posts a child card into the thread —
+        title editing must stay strictly in-place with zero extra messages.
+        """
+        binding = session.channel_binding
+        if not self._session_has_editable_root_card(session) or binding is None:
+            return False, "该话题没有可编辑的机器人根卡片"
+        channel = self.channels.get(binding.channel_kind)
+        if channel is None or not channel.capabilities().editable_message:
+            return False, "当前通道不支持原地修改根卡片"
+        view = self._build_status_card_view(
+            session,
+            include_title_edit=True,
+            editing_title=editing_title,
+        )
+        root_id = str(binding.root_message_id)
+        try:
+            edited = await channel.edit_view(binding, root_id, view)
+        except PermanentDeliveryError as exc:
+            _log_degrade(
+                "root_title_edit_failed",
+                session_id=session.session_id,
+                message_id=root_id,
+                permanent=True,
+                error=exc,
+            )
+            return False, f"根卡片无法修改（可能已超过平台编辑时限或被删除）：{exc}"
+        except Exception as exc:
+            _log_degrade(
+                "root_title_edit_failed",
+                session_id=session.session_id,
+                message_id=root_id,
+                permanent=False,
+                error=exc,
+            )
+            return False, f"修改根卡片失败：{exc}"
+        if not edited:
+            return False, "修改根卡片被通道拒绝"
+        binding.capabilities.pop("root_card_edit_failures", None)
+        if editing_title:
+            # Invalidate the cached normal fingerprint so Cancel / unchanged
+            # Save / TTL expiry will always repaint back to normal mode.
+            self._status_card_fingerprints.pop(session.session_id, None)
+        else:
+            fingerprint = self._status_card_fingerprint(view)
+            self._status_card_fingerprints[session.session_id] = (root_id, fingerprint)
+        return True, ""
+
+    async def set_user_custom_title(
+        self,
+        session: Session,
+        raw_title: str,
+    ) -> tuple[bool, str, str]:
+        """Set a locked user-custom title and patch the root card in place.
+
+        Returns ``(ok, reason, user_message)``. On permanent/transient root-card
+        patch failure, rolls back ``cached_title`` / ``title_source`` so state
+        never diverges from the visible root card.
+        """
+        cleaned = _clean_session_title(raw_title)
+        if not cleaned:
+            return False, "empty_title", "标题不能为空"
+        prev_title = session.cached_title
+        prev_source = session.title_source
+        prev_refreshed_at = session.title_refreshed_at
+        session.cached_title = cleaned
+        session.title_source = "user_custom"
+        session.title_refreshed_at = self._now()
+        self._status_card_fingerprints.pop(session.session_id, None)
+        # Keep _title_edit_sessions intact while the patch is in flight so a
+        # concurrent refresh cannot overwrite an open edit form or leak the
+        # uncommitted title if the patch fails.
+        patched, error_detail = await self._patch_root_status_card_in_place(
+            session, editing_title=False
+        )
+        if not patched:
+            session.cached_title = prev_title
+            session.title_source = prev_source
+            session.title_refreshed_at = prev_refreshed_at
+            return False, "root_card_uneditable", error_detail or "无法更新根卡片标题"
+        self._title_edit_sessions.pop(session.session_id, None)
+        self._notify_state_changed()
+        return True, "title_updated", "✅ 标题已更新"
+
+    def schedule_llm_title_summary(
+        self,
+        session: Session,
+        *,
+        user_text: str = "",
+        assistant_text: str = "",
+    ) -> asyncio.Task[Any] | None:
+        """Spawn a best-effort background task to refine a session's short title.
+
+        Runs at most once per session, never blocks the turn, and never
+        overwrites a ``llm_summary`` or ``user_custom`` title.
+        """
+        if self.title_summarizer is None:
+            return None
+        if session.session_id in self._title_summary_attempted:
+            return None
+        if _session_title_source_rank(session.title_source) >= _session_title_source_rank(
+            "llm_summary"
+        ):
+            return None
+        prompt_text = str(
+            user_text
+            or self._session_first_prompts.pop(session.session_id, "")
+            or session.cached_title
+            or ""
+        ).strip()
+        reply_text = str(assistant_text or "").strip()
+        if not prompt_text and not reply_text:
+            return None
+        if len(self._title_summary_attempted) >= 2048:
+            self._title_summary_attempted.clear()
+        self._title_summary_attempted.add(session.session_id)
+        session_id = session.session_id
+        summarizer = self.title_summarizer
+
+        async def _run() -> None:
+            try:
+                raw_summary = await _maybe_await(
+                    summarizer(user_text=prompt_text, assistant_text=reply_text)
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _log_degrade(
+                    "session_title_summary_failed",
+                    session_id=session_id,
+                    error=exc,
+                )
+                return
+            cleaned = _clean_session_title(str(raw_summary or ""))
+            if not cleaned:
+                return
+            try:
+                live = self.sessions.get(session_id)
+            except KeyError:
+                return
+            changed = await self._maybe_refresh_session_title(
+                live, title=cleaned, source="llm_summary"
+            )
+            if not changed:
+                return
+            try:
+                await self.refresh_session_status_card(live)
+            except Exception as exc:
+                _log_degrade(
+                    "session_title_summary_card_refresh_failed",
+                    session_id=session_id,
+                    error=exc,
+                )
+            try:
+                self._notify_state_changed()
+            except Exception as exc:
+                _log_degrade(
+                    "session_title_summary_save_failed",
+                    session_id=session_id,
+                    error=exc,
+                )
+
+        task = asyncio.create_task(_run())
+        self._title_summary_tasks.add(task)
+        task.add_done_callback(self._title_summary_tasks.discard)
+        return task
+
+    def cancel_title_summary_tasks(self) -> None:
+        for task in list(self._title_summary_tasks):
+            if not task.done():
+                task.cancel()
+
+    async def cancel_and_wait_title_summary_tasks(self) -> None:
+        tasks = [task for task in list(self._title_summary_tasks) if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def refresh_session_status_card(
+        self,
+        session: Session,
+        *,
+        force: bool = False,
+    ) -> None:
         binding = session.channel_binding
         if binding is None or not bool(binding.capabilities.get("status_card")):
             return
         if self._delivery_is_dead(binding):
             return
+        if not force and self._is_title_editing(session.session_id):
+            return
         channel = self.channels.get(binding.channel_kind)
         if channel is None:
             return
-        health = self.check_session_health(session.session_id, progress_timeout=0)
-        view = dict(health.view_model)
-        view["actions"] = self._status_card_actions(session)
+        view = self._build_status_card_view(
+            session, include_title_edit=True, editing_title=False
+        )
         message_id = str(binding.health_message_id or "")
         fingerprint = self._status_card_fingerprint(view)
         # Keyed by the message the fingerprint was taken ON, not just the
@@ -1733,6 +1992,14 @@ class Orchestrator:
             ):
                 return
             binding.health_message_id = ""
+            # Demoting to a child card drops the root-only edit_title button;
+            # recompute the view + fingerprint so the child card neither shows
+            # a dead button nor triggers a redundant follow-up edit on the next
+            # refresh.
+            view = self._build_status_card_view(
+                session, include_title_edit=False, editing_title=False
+            )
+            fingerprint = self._status_card_fingerprint(view)
         try:
             new_message_id = await channel.send_view(binding, view)
         except Exception as exc:
@@ -1756,11 +2023,23 @@ class Orchestrator:
                 fingerprint,
             )
 
-    @staticmethod
-    def _status_card_actions(session: Session) -> list[dict[str, Any]]:
-        if not _session_is_external_tui_takeover_candidate(session):
-            return []
-        return [{"action": "request_takeover", "label": "Take over"}]
+    def _status_card_actions(
+        self,
+        session: Session,
+        *,
+        include_title_edit: bool = False,
+    ) -> list[dict[str, Any]]:
+        actions: list[dict[str, Any]] = []
+        if _session_is_external_tui_takeover_candidate(session):
+            actions.append({"action": "request_takeover", "label": "Take over"})
+        if include_title_edit and self._session_has_editable_root_card(session):
+            binding = session.channel_binding
+            channel = (
+                self.channels.get(binding.channel_kind) if binding is not None else None
+            )
+            if channel is not None and channel.capabilities().editable_message:
+                actions.append({"action": "edit_title", "label": "✏️ 改标题"})
+        return actions
 
     def _authorize_session_control(
         self,
@@ -1816,8 +2095,15 @@ class Orchestrator:
                 self.revive_delivery(revived.channel_binding)
         try:
             if inbound.callback:
-                await self._ack_callback_event(inbound)
-                result = await self._handle_callback_event(inbound)
+                cb_data = str(
+                    (inbound.callback or {}).get("data", "")
+                    or (inbound.callback or {}).get("token", "")
+                )
+                if cb_data in _TITLE_CALLBACK_ACTIONS:
+                    result = await self._handle_title_callback(inbound, cb_data)
+                else:
+                    await self._ack_callback_event(inbound)
+                    result = await self._handle_callback_event(inbound)
             else:
                 key = inbound.binding_key()
                 actor = ActorRef(inbound.channel_kind, inbound.sender_id, inbound.sender_display)
@@ -2034,11 +2320,169 @@ class Orchestrator:
             ),
         )
 
-    async def _ack_callback_event(self, inbound: InboundEvent) -> None:
+    async def _ack_callback_event(
+        self,
+        inbound: InboundEvent,
+        *,
+        message: str = "",
+        ok: bool = True,
+    ) -> None:
         channel = self.channels.get(inbound.channel_kind)
         if channel is None or not channel.capabilities().private_callback_ack:
             return
-        await channel.ack_callback(inbound)
+        if message or not ok:
+            await channel.ack_callback(inbound, message=message, ok=ok)
+        else:
+            await channel.ack_callback(inbound)
+
+    def resolve_session_for_title_action(
+        self,
+        inbound: InboundEvent,
+        *,
+        is_card_callback: bool = False,
+    ) -> Session | None:
+        """Find the session targeted by a root-card title callback or /title.
+
+        Unlike ``resolve_active_binding``, this also resolves stopped threads
+        even when ``thread_id != root_message_id``, preferring active sessions
+        first and otherwise the most recently updated stopped session.
+        """
+        exact_id = self.sessions.resolve_binding(inbound.binding_key())
+        if exact_id:
+            try:
+                exact = self.sessions.get(exact_id)
+            except KeyError:
+                exact = None
+            if exact is not None and (
+                is_card_callback
+                or inbound.thread_id
+                or inbound.root_message_id
+                or exact.status != "stopped"
+            ):
+                return exact
+        target_msg = str(inbound.message_id or "")
+        target_root = str(inbound.root_message_id or "")
+        target_thread = str(inbound.thread_id or "")
+        candidates: list[Session] = []
+        for session in self.sessions.iter_sessions():
+            binding = session.channel_binding
+            if binding is None:
+                continue
+            if (
+                binding.channel_kind,
+                binding.account_id,
+                binding.chat_id,
+            ) != (inbound.channel_kind, inbound.account_id, inbound.chat_id):
+                continue
+            if is_card_callback:
+                if target_msg and target_msg in {
+                    str(binding.root_message_id or ""),
+                    str(binding.health_message_id or ""),
+                }:
+                    candidates.append(session)
+                elif target_root and target_root == str(binding.root_message_id or ""):
+                    candidates.append(session)
+            else:
+                if target_root and target_root == str(binding.root_message_id or ""):
+                    candidates.append(session)
+                elif target_thread and target_thread in {
+                    str(binding.thread_id or ""),
+                    str(binding.root_message_id or ""),
+                }:
+                    candidates.append(session)
+        if not candidates:
+            return None
+        candidates.sort(
+            key=lambda item: (
+                1 if item.status != "stopped" else 0,
+                float(item.last_progress_at or item.created_at or 0.0),
+            ),
+            reverse=True,
+        )
+        return candidates[0]
+
+    async def _handle_title_callback(
+        self,
+        inbound: InboundEvent,
+        action: str,
+    ) -> SubmitResult:
+        toast_message = "✅ 已收到，正在处理"
+        toast_ok = True
+        try:
+            session = self.resolve_session_for_title_action(inbound, is_card_callback=True)
+            if session is None:
+                toast_message = "未找到对应会话"
+                toast_ok = False
+                return SubmitResult(False, BlockedReason.NOT_FOUND)
+            actor = ActorRef(inbound.channel_kind, inbound.sender_id, inbound.sender_display)
+            authz_result = self._authorize_session_control(
+                session.session_id, actor, action="edit_title"
+            )
+            if not authz_result.allowed:
+                toast_message = "无权限修改该话题标题"
+                toast_ok = False
+                return SubmitResult(False, authz_result.reason)
+            if action == "edit_title":
+                if not self._session_has_editable_root_card(session):
+                    toast_message = "该话题根卡片不支持原地修改"
+                    toast_ok = False
+                    return SubmitResult(False, "root_card_uneditable")
+                self._title_edit_sessions[session.session_id] = (
+                    self._now() + TITLE_EDIT_TTL_SECONDS
+                )
+                self._status_card_fingerprints.pop(session.session_id, None)
+                patched, err = await self._patch_root_status_card_in_place(
+                    session, editing_title=True
+                )
+                if not patched:
+                    self._title_edit_sessions.pop(session.session_id, None)
+                    toast_message = err or "无法展开标题编辑框"
+                    toast_ok = False
+                    return SubmitResult(False, "root_card_uneditable")
+                toast_message = "✏️ 请在卡片内输入新标题"
+                return SubmitResult(True, "title_edit_opened")
+            if action == "cancel_edit_title":
+                self._title_edit_sessions.pop(session.session_id, None)
+                self._status_card_fingerprints.pop(session.session_id, None)
+                patched, err = await self._patch_root_status_card_in_place(
+                    session, editing_title=False
+                )
+                if not patched:
+                    toast_message = err or "还原卡片失败"
+                    toast_ok = False
+                    return SubmitResult(False, "root_card_uneditable")
+                toast_message = "已取消"
+                return SubmitResult(True, "title_edit_cancelled")
+            if action == "save_title":
+                form_values = (inbound.callback or {}).get("form")
+                raw_title = (
+                    str(form_values.get("title", "") or "")
+                    if isinstance(form_values, dict)
+                    else ""
+                )
+                cleaned = _clean_session_title(raw_title)
+                if not cleaned:
+                    toast_message = "⚠️ 标题不能为空"
+                    toast_ok = False
+                    return SubmitResult(False, "empty_title")
+                ok, reason, msg = await self.set_user_custom_title(session, cleaned)
+                toast_message = msg
+                toast_ok = ok
+                return SubmitResult(ok, reason)
+            toast_message = "未知的标题操作"
+            toast_ok = False
+            return SubmitResult(False, BlockedReason.INVALID_TOKEN)
+        except Exception:
+            toast_message = "修改标题时发生错误"
+            toast_ok = False
+            raise
+        finally:
+            try:
+                await self._ack_callback_event(
+                    inbound, message=toast_message, ok=toast_ok
+                )
+            except Exception:
+                pass
 
     async def _flip_decided_card(
         self,
@@ -3717,6 +4161,17 @@ class Orchestrator:
                 if delta:
                     turn_text_parts.append(delta)
                     turn_text_len += len(delta)
+            if event.type == AgentEventType.SESSION_TITLE:
+                native_title = str(event.payload.get("title", "") or "")
+                changed = await self._maybe_refresh_session_title(
+                    session,
+                    title=native_title,
+                    source="agent_summary",
+                )
+                if changed:
+                    await self.refresh_session_status_card(session)
+                    self._notify_state_changed()
+                continue
             self._record_session_progress(session, event)
             if (
                 event.type == AgentEventType.SESSION_ERROR
@@ -3771,9 +4226,16 @@ class Orchestrator:
                 # whose message is whitespace is truthy, and would shadow the
                 # accumulated deltas with something that cleans down to "".
                 completion_text = str(event.payload.get("message", "") or "").strip()
-                await self._maybe_refresh_session_title(
+                assistant_material = completion_text or "".join(turn_text_parts)
+                title_changed = await self._maybe_refresh_session_title(
                     session,
-                    assistant_text=completion_text or "".join(turn_text_parts),
+                    assistant_text=assistant_material,
+                )
+                if title_changed:
+                    self._notify_state_changed()
+                self.schedule_llm_title_summary(
+                    session,
+                    assistant_text=assistant_material,
                 )
                 # Read BEFORE the turn-end reset below, and only for a real
                 # completion: a SESSION_ERROR already speaks for itself.
@@ -3995,6 +4457,8 @@ class Orchestrator:
         binding.capabilities.pop("tool_progress_lines", None)
 
     def _record_session_progress(self, session: Session, event: AgentEvent) -> None:
+        if event.type == AgentEventType.SESSION_TITLE:
+            return
         session.last_progress_at = self._now()
         session.last_progress_event = event.type
         model = str(event.payload.get("model", "") or "")
@@ -4083,6 +4547,8 @@ class Orchestrator:
         if event.type == AgentEventType.BACKGROUND_TASKS:
             # Status-card only; renders as no channel text.
             return {"type": "background_tasks", "count": int(event.payload.get("count", 0) or 0)}
+        if event.type == AgentEventType.SESSION_TITLE:
+            return {"type": "session_title", "title": str(event.payload.get("title", "") or "")}
         if event.type in {
             AgentEventType.TOOL_STARTED,
             AgentEventType.TOOL_COMPLETED,
@@ -4198,4 +4664,6 @@ def _submit_result_completes_inbound_ledger(result: SubmitResult) -> bool:
         # redelivery would only be refused again and re-send the note.
         "stale_inbound",
         "keep_readonly",
+        "empty_title",
+        "root_card_uneditable",
     }

@@ -34,6 +34,7 @@ _BUTTON_PRIMARY_ACTIONS = {
     "confirm_takeover",
     "takeover_and_send",
     "takeover_approve",
+    "save_title",
 }
 _BUTTON_DANGER_ACTIONS = {"deny", "decline", "cancel", "takeover_deny"}
 
@@ -327,10 +328,39 @@ def _health_card(view: dict[str, Any]) -> dict[str, Any]:
     reason = str(view.get("reason", "") or "")
     if status in {"error", "stale"} and reason:
         elements.append(_md_div(f"**原因**: {escape_lark_md(_inline(reason))}"))
-    buttons = [_button(action) for action in view.get("actions", []) if isinstance(action, dict)]
-    if buttons:
-        elements.append(_action_row(buttons))
     title = str(view.get("title", "") or "WalkCode 会话")
+    if view.get("editing_title"):
+        elements.append(
+            {
+                "tag": "form",
+                "name": "title_form",
+                "elements": [
+                    {
+                        "tag": "input",
+                        "name": "title",
+                        "default_value": _clip(_inline(title), 40, ""),
+                        "max_length": 40,
+                        "width": "fill",
+                        "placeholder": {"tag": "plain_text", "content": "输入新话题标题（最多 40 字）"},
+                    },
+                    {
+                        "tag": "button",
+                        "action_type": "form_submit",
+                        "name": "save_title",
+                        "text": {"tag": "plain_text", "content": "✅ 保存标题"},
+                        "type": "primary",
+                        "value": {"action": "save_title"},
+                    },
+                ],
+            }
+        )
+        elements.append(
+            _action_row([_button({"action": "cancel_edit_title", "label": "取消"}, btn_type="default")])
+        )
+    else:
+        buttons = [_button(action) for action in view.get("actions", []) if isinstance(action, dict)]
+        if buttons:
+            elements.append(_action_row(buttons))
     return _card_message(title, template, elements)
 
 

@@ -42,6 +42,7 @@ class FakeChannelAdapter:
         self.sent_views: list[dict[str, Any]] = []
         self.downloaded_attachments: list[str] = []
         self.acknowledged_callbacks: list[str] = []
+        self.acknowledged_callback_details: list[dict[str, Any]] = []
         self.deleted_messages: list[dict[str, Any]] = []
         self.reactions: list[dict[str, Any]] = []
 
@@ -85,8 +86,17 @@ class FakeChannelAdapter:
         )
         return True
 
-    async def ack_callback(self, inbound: InboundEvent) -> None:
+    async def ack_callback(
+        self,
+        inbound: InboundEvent,
+        *,
+        message: str = "",
+        ok: bool = True,
+    ) -> None:
         self.acknowledged_callbacks.append(inbound.event_id)
+        self.acknowledged_callback_details.append(
+            {"event_id": inbound.event_id, "message": message, "ok": ok}
+        )
 
     async def download_attachment(self, attachment: AttachmentRef) -> AttachmentRef:
         self.downloaded_attachments.append(attachment.source_id)

@@ -224,9 +224,11 @@ class LarkLiveCaller:
         if method == "ackCallback":
             resolved = False
             if self._ack_registry is not None:
+                toast_content = str(payload.get("message", "") or "✅ 已收到，正在处理")
+                toast_type = "success" if payload.get("ok", True) else "error"
                 resolved = self._ack_registry.resolve(
                     str(payload.get("event_id", "")),
-                    {"toast": {"type": "success", "content": "✅ 已收到，正在处理"}},
+                    {"toast": {"type": toast_type, "content": toast_content}},
                 )
             return {"ok": True, "resolved": resolved}
         operation = build_operation(method, payload)

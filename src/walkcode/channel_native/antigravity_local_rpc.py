@@ -67,6 +67,7 @@ class AntigravityCascadeState:
     cascade_id: str
     status: str
     step_count: int
+    summary: str = ""
 
 
 @dataclass(frozen=True)
@@ -361,6 +362,9 @@ class AntigravityLocalRpcClient:
         summaries = traj.get("trajectorySummaries")
         summary = summaries.get(safe_id, {}) if isinstance(summaries, dict) else {}
         status = str(summary.get("status") or "") if isinstance(summary, dict) else ""
+        title_summary = (
+            str(summary.get("summary") or "").strip() if isinstance(summary, dict) else ""
+        )
         try:
             step_count = int(summary.get("stepCount") or 0) if isinstance(summary, dict) else 0
         except (TypeError, ValueError):
@@ -370,6 +374,7 @@ class AntigravityLocalRpcClient:
             cascade_id=safe_id,
             status=status,
             step_count=step_count,
+            summary=title_summary,
         )
 
     def fetch_user_input_config(
