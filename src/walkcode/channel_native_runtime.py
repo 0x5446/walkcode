@@ -884,10 +884,14 @@ class ChannelNativeRuntime:
                     session.session_id,
                     progress_timeout=0,
                 ).view_model
-                view["actions"] = self.orchestrator._status_card_actions(session)
+                view["actions"] = self.orchestrator._status_card_actions(
+                    session, include_title_edit=True
+                )
             else:
                 view = self._runtime_status_view()
-            await channel.send_view(self._command_reply_binding(inbound, session), view)
+            sent_id = await channel.send_view(self._command_reply_binding(inbound, session), view)
+            if session is not None and sent_id:
+                self.orchestrator.register_status_card_message(session, str(sent_id))
             return SubmitResult(True, "bot_command")
         if name == "sessions":
             sessions = self.state.sessions.list_sessions(

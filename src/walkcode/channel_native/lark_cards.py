@@ -125,6 +125,9 @@ def _button(action: dict[str, Any], *, btn_type: str | None = None, label: str |
     token = str(action.get("token", "") or "")
     if token:
         value["token"] = token
+    session_id = str(action.get("session_id", "") or "")
+    if session_id:
+        value["session_id"] = session_id
     return {
         "tag": "button",
         "text": {"tag": "plain_text", "content": _clip(_inline(label or str(action.get("label", name))), 60, "...")},
@@ -330,6 +333,11 @@ def _health_card(view: dict[str, Any]) -> dict[str, Any]:
         elements.append(_md_div(f"**原因**: {escape_lark_md(_inline(reason))}"))
     title = str(view.get("title", "") or "WalkCode 会话")
     if view.get("editing_title"):
+        save_value: dict[str, Any] = {"action": "save_title"}
+        cancel_action: dict[str, Any] = {"action": "cancel_edit_title", "label": "取消"}
+        if session_id:
+            save_value["session_id"] = session_id
+            cancel_action["session_id"] = session_id
         elements.append(
             {
                 "tag": "form",
@@ -349,13 +357,13 @@ def _health_card(view: dict[str, Any]) -> dict[str, Any]:
                         "name": "save_title",
                         "text": {"tag": "plain_text", "content": "✅ 保存标题"},
                         "type": "primary",
-                        "value": {"action": "save_title"},
+                        "value": save_value,
                     },
                 ],
             }
         )
         elements.append(
-            _action_row([_button({"action": "cancel_edit_title", "label": "取消"}, btn_type="default")])
+            _action_row([_button(cancel_action, btn_type="default")])
         )
     else:
         buttons = [_button(action) for action in view.get("actions", []) if isinstance(action, dict)]

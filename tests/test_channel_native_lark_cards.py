@@ -278,10 +278,13 @@ class HealthCardTests(unittest.TestCase):
         self.assertEqual(inputs[0]["default_value"], "HomePC 休眠")
         submits = [c for c in form["elements"] if c.get("action_type") == "form_submit"]
         self.assertEqual(len(submits), 1)
-        self.assertEqual(submits[0]["value"], {"action": "save_title"})
+        self.assertEqual(submits[0]["value"], {"action": "save_title", "session_id": "sess-1"})
         action_rows = [el for el in elements if isinstance(el, dict) and el.get("tag") == "action"]
         self.assertEqual(len(action_rows), 1)
-        self.assertEqual(action_rows[0]["actions"][0]["value"], {"action": "cancel_edit_title"})
+        self.assertEqual(
+            action_rows[0]["actions"][0]["value"],
+            {"action": "cancel_edit_title", "session_id": "sess-1"},
+        )
 
     def test_health_card_shows_model_and_context_usage(self):
         message = render_lark_message(

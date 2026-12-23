@@ -912,7 +912,7 @@ class RootCardInlineTitleEditTests(unittest.TestCase):
 
     def test_edit_title_button_only_on_editable_root_status_card(self):
         orchestrator, channel, session, _, _, _, _ = self._setup()
-        # /status default call omits edit_title
+        # Default call (include_title_edit=False) omits edit_title
         self.assertEqual(orchestrator._status_card_actions(session), [])
         # Root status card includes edit_title
         actions = orchestrator._status_card_actions(session, include_title_edit=True)
@@ -1141,6 +1141,232 @@ class RootCardInlineTitleEditTests(unittest.TestCase):
         self.assertEqual(session.title_source, "initial_user_input")
         self.assertEqual(channel.sends, 0)
         self.assertEqual(session.channel_binding.health_message_id, "root-1")
+
+    def test_child_status_card_inline_edit_updates_both_root_and_status_card_with_cross_chat_guard(self):
+        orchestrator, channel, session, _, _, InboundEvent, _ = self._setup()
+        status_msg_id = "om_status_child_1"
+
+        # 0. Untracked child message_id is rejected (prevents arbitrary message overwrite)
+        untracked_ev = InboundEvent(
+            event_id="ev-untracked-child",
+            channel_kind="fake",
+            account_id="bot",
+            chat_id="chat-1",
+            thread_id="om_arbitrary_card",
+            message_id="om_arbitrary_card",
+            root_message_id="om_arbitrary_card",
+            sender_id="user-1",
+            sender_display="User One",
+            text="",
+            callback={
+                "token": "",
+                "action": "edit_title",
+                "data": "edit_title",
+                "value": {"action": "edit_title", "session_id": session.session_id},
+                "form": {},
+            },
+        )
+        res_untracked = asyncio.run(
+            orchestrator.handle_inbound_event(
+                untracked_ev, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertFalse(res_untracked.accepted)
+
+        # Register the legitimate child /status card id
+        orchestrator.register_status_card_message(session, status_msg_id)
+
+        # 1. Cross-chat forged callback must fail closed even when attacker's chat also hosts a session
+        other_binding = ChannelBinding(
+            channel_kind="fake",
+            account_id="bot",
+            chat_id="other-chat-999",
+            thread_id=status_msg_id,
+            root_message_id=status_msg_id,
+            health_message_id=status_msg_id,
+            capabilities={"status_card": True},
+        )
+        other_session = asyncio.run(
+            orchestrator.start_session(other_binding, "antigravity_acp", "/tmp", _actor())
+        )
+        other_session.cached_title = "另一个群的话题"
+        forged_ev = InboundEvent(
+            event_id="ev-forged-chat",
+            channel_kind="fake",
+            account_id="bot",
+            chat_id="other-chat-999",
+            thread_id=status_msg_id,
+            message_id=status_msg_id,
+            root_message_id=status_msg_id,
+            sender_id="user-1",
+            sender_display="User One",
+            text="",
+            callback={
+                "token": "",
+                "action": "edit_title",
+                "data": "edit_title",
+                "value": {"action": "edit_title", "session_id": session.session_id},
+                "form": {},
+            },
+        )
+        res_forged = asyncio.run(
+            orchestrator.handle_inbound_event(
+                forged_ev, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertFalse(res_forged.accepted)
+        self.assertEqual(other_session.cached_title, "另一个群的话题")
+
+        # 2. Clicking edit_title on registered child /status card expands ONLY the child card
+        open_child = InboundEvent(
+            event_id="ev-child-open",
+            channel_kind="fake",
+            account_id="bot",
+            chat_id="chat-1",
+            thread_id=status_msg_id,
+            message_id=status_msg_id,
+            root_message_id=status_msg_id,
+            sender_id="user-1",
+            sender_display="User One",
+            text="",
+            callback={
+                "token": "",
+                "action": "edit_title",
+                "data": "edit_title",
+                "value": {"action": "edit_title", "session_id": session.session_id},
+                "form": {},
+            },
+        )
+        res_open = asyncio.run(
+            orchestrator.handle_inbound_event(
+                open_child, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertTrue(res_open.accepted)
+        self.assertEqual(channel.sent_views[-1]["message_id"], status_msg_id)
+        self.assertTrue(channel.sent_views[-1]["view"].get("editing_title"))
+        # Root card edit lock is NOT engaged when editing on a child /status card
+        self.assertFalse(orchestrator._is_title_editing(session.session_id))
+
+        # 3. Cancel on child /status card restores only the child card
+        cancel_child = InboundEvent(
+            event_id="ev-child-cancel",
+            channel_kind="fake",
+            account_id="bot",
+            chat_id="chat-1",
+            thread_id=status_msg_id,
+            message_id=status_msg_id,
+            root_message_id=status_msg_id,
+            sender_id="user-1",
+            sender_display="User One",
+            text="",
+            callback={
+                "token": "",
+                "action": "cancel_edit_title",
+                "data": "cancel_edit_title",
+                "value": {"action": "cancel_edit_title", "session_id": session.session_id},
+                "form": {},
+            },
+        )
+        res_cancel = asyncio.run(
+            orchestrator.handle_inbound_event(
+                cancel_child, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertTrue(res_cancel.accepted)
+        self.assertEqual(channel.sent_views[-1]["message_id"], status_msg_id)
+        self.assertFalse(channel.sent_views[-1]["view"].get("editing_title"))
+
+        # 4. Save on child /status card patches BOTH root card AND child /status card
+        before_save = len(channel.sent_views)
+        save_child = InboundEvent(
+            event_id="ev-child-save",
+            channel_kind="fake",
+            account_id="bot",
+            chat_id="chat-1",
+            thread_id=status_msg_id,
+            message_id=status_msg_id,
+            root_message_id=status_msg_id,
+            sender_id="user-1",
+            sender_display="User One",
+            text="",
+            callback={
+                "token": "",
+                "action": "save_title",
+                "data": "save_title",
+                "value": {"action": "save_title", "session_id": session.session_id},
+                "form": {"title": "从底部状态卡改的新标题"},
+            },
+        )
+        res_save = asyncio.run(
+            orchestrator.handle_inbound_event(
+                save_child, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertTrue(res_save.accepted)
+        self.assertEqual(session.cached_title, "从底部状态卡改的新标题")
+        self.assertEqual(session.title_source, "user_custom")
+        edited_ids = [v["message_id"] for v in channel.sent_views[before_save:] if v.get("edited")]
+        self.assertEqual(edited_ids, ["root-1", status_msg_id])
+        self.assertEqual(channel.sent_views[-1]["view"]["title"], "从底部状态卡改的新标题")
+        self.assertFalse(channel.sent_views[-1]["view"].get("editing_title"))
+
+    def test_runtime_status_command_registers_child_card_with_edit_title_action(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = _TitleLarkApi()
+            cfg = ChannelNativeConfig.from_env(
+                {
+                    "WALKCODE_CHANNEL": "lark",
+                    "LARK_APP_ID": "cli_x",
+                    "LARK_APP_SECRET": "s",
+                    "WALKCODE_AGENT": "claude",
+                    "LARK_ALLOWED_CHAT_IDS": "oc_123",
+                    "LARK_ALLOWED_OPEN_IDS": "ou_owner",
+                    "WALKCODE_STATE_PATH": str(Path(tmp) / "state.json"),
+                    "WALKCODE_CWD": tmp,
+                }
+            )
+            runtime = ChannelNativeRuntime.from_config(
+                cfg,
+                lark_api=api,
+                transports={
+                    "claude_headless": FakeAgentTransport("claude_headless", _transport_caps())
+                },
+            )
+            asyncio.run(
+                runtime.process_tui_hook(
+                    hook_type="UserPromptSubmit",
+                    agent="claude",
+                    payload={"session_id": "claude-status-1", "cwd": tmp, "prompt": "原始标题"},
+                )
+            )
+            session = _only_session(runtime)
+            root_id = session.channel_binding.root_message_id
+            before_calls = len(api.calls)
+
+            status_ev = {
+                "header": {"event_id": "evt-status-1", "event_type": "im.message.receive_v1"},
+                "event": {
+                    "sender": {"sender_id": {"open_id": "ou_owner"}, "sender_type": "user"},
+                    "message": {
+                        "message_id": "om_status_cmd",
+                        "root_id": root_id,
+                        "chat_id": "oc_123",
+                        "message_type": "text",
+                        "content": '{"text": "/status"}',
+                    },
+                },
+            }
+            res = asyncio.run(runtime.process_channel_event(status_ev))
+            self.assertTrue(res.accepted)
+            send_calls = [p for m, p in api.calls[before_calls:] if m == "sendCard"]
+            self.assertEqual(len(send_calls), 1)
+            actions = send_calls[0]["view"].get("actions", [])
+            edit_actions = [a for a in actions if a.get("action") == "edit_title"]
+            self.assertEqual(len(edit_actions), 1)
+            self.assertEqual(edit_actions[0].get("session_id"), session.session_id)
+            tracked = session.channel_binding.capabilities.get("status_card_message_ids", [])
+            self.assertEqual(len(tracked), 1)
 
 
 class AutoTitleAndSilentCommandTests(unittest.TestCase):
