@@ -1791,6 +1791,183 @@ class AutoTitleAndSilentCommandTests(unittest.TestCase):
         child_actions = [a.get("action") for a in channel.sent_views[-1]["view"].get("actions", [])]
         self.assertNotIn("edit_title", child_actions)
 
+    def test_antigravity_print_title_summarizer_runs_and_cleans_up_conversation(self):
+        import io
+        import json
+        import os
+        import stat
+        import sys
+        from types import SimpleNamespace
+        from unittest import mock
+        from walkcode.channel_native import ChannelConfigError
+        from walkcode.channel_native.process_control import (
+            _command_is_antigravity_print_process,
+            _command_is_antigravity_tui_process,
+        )
+        from walkcode.channel_native_runtime import (
+            _build_title_summarizer,
+            _cleanup_antigravity_conversation,
+            _parse_antigravity_print_json,
+            _summarize_title_via_antigravity_cli,
+            run_native_cli,
+        )
+
+        # 1. Parser supports noisy single-line JSON, multi-line JSON, and stream-json NDJSON
+        cid, resp = _parse_antigravity_print_json(
+            'some log line\n{"conversation_id":"conv-abc-123","status":"SUCCESS","response":"「HomePC 自动休眠」\\n"}'
+        )
+        self.assertEqual(cid, "conv-abc-123")
+        self.assertIn("HomePC 自动休眠", resp)
+        cid_pretty, resp_pretty = _parse_antigravity_print_json(
+            '{\n  "conversation_id": "conv-pretty-1",\n  "status": "SUCCESS",\n  "response": "多行标题"\n}'
+        )
+        self.assertEqual((cid_pretty, resp_pretty), ("conv-pretty-1", "多行标题"))
+        cid_stream, resp_stream = _parse_antigravity_print_json(
+            '{"event":"init","conversation_id":"conv-stream-1"}\n'
+            '{"unrelated": true}\n'
+            '{"event":"result","result":{"conversation_id":"conv-stream-1","status":"SUCCESS","response":"流式标题\\n"}}'
+        )
+        self.assertEqual((cid_stream, resp_stream), ("conv-stream-1", "流式标题\n"))
+        cid_err, resp_err = _parse_antigravity_print_json(
+            '{"conversation_id":"conv-err-1","status":"ERROR","response":"should ignore"}'
+        )
+        self.assertEqual(cid_err, "conv-err-1")
+        self.assertEqual(resp_err, "")
+
+        # 2. Fake agy binary verifies locked isolation flags, stream-json, and guaranteed cleanup
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "invocations.jsonl"
+            fake_agy = Path(tmp) / "agy"
+            fake_agy.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys, time\n"
+                f"with open({str(log_path)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd(), 'suppress': os.environ.get('WALKCODE_SUPPRESS_HOOKS', '')}) + '\\n')\n"
+                "if len(sys.argv) >= 3 and sys.argv[1] == 'conversations' and sys.argv[2] == 'clean':\n"
+                "    if sys.argv[-1] == 'fail-clean':\n"
+                "        sys.exit(2)\n"
+                "    print('Deleted 1 conversation(s)')\n"
+                "    sys.exit(0)\n"
+                "if 'TIMEOUT_TEST' in ' '.join(sys.argv):\n"
+                "    print(json.dumps({'event': 'init', 'conversation_id': 'tmp-timeout-77'}), flush=True)\n"
+                "    time.sleep(30)\n"
+                "print(json.dumps({'event': 'init', 'conversation_id': 'tmp-conv-99'}), flush=True)\n"
+                "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'tmp-conv-99', 'status': 'SUCCESS', 'response': 'HomePC 远程休眠\\n'}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IXUSR)
+
+            title = asyncio.run(
+                _summarize_title_via_antigravity_cli(
+                    {"cli_path": str(fake_agy)},
+                    user_text="你说 HomePC 怎么自动休眠",
+                    assistant_text="已经配好 systemd 休眠",
+                )
+            )
+            self.assertEqual(title, "HomePC 远程休眠")
+            invocations = [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(invocations), 2)
+            argv0 = invocations[0]["argv"]
+            self.assertIn("--no-server", argv0)
+            self.assertIn("--sandbox", argv0)
+            self.assertIn("--settings", argv0)
+            self.assertIn("stream-json", argv0)
+            self.assertIn("--model", argv0)
+            self.assertIn("gemini-helium-low", argv0)
+            self.assertIn("--disable-slash-commands", argv0)
+            self.assertEqual(invocations[0]["suppress"], "1")
+            self.assertNotEqual(invocations[0]["cwd"], os.getcwd())
+            self.assertEqual(
+                invocations[1]["argv"],
+                ["conversations", "clean", "--yes", "tmp-conv-99"],
+            )
+
+            # 3. Leading-dash conv_id is rejected (no option injection)
+            log_path.write_text("", encoding="utf-8")
+            asyncio.run(
+                _cleanup_antigravity_conversation(
+                    str(fake_agy), "--older-than", env=dict(os.environ)
+                )
+            )
+            self.assertEqual(log_path.read_text(encoding="utf-8"), "")
+
+            # 4. Non-zero exit from conversations clean raises so degrade logs fire
+            with self.assertRaises(RuntimeError):
+                asyncio.run(
+                    _cleanup_antigravity_conversation(
+                        str(fake_agy), "fail-clean", env=dict(os.environ)
+                    )
+                )
+
+            # 5. Timeout after stream-json init STILL cleans up tmp-timeout-77
+            log_path.write_text("", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                asyncio.run(
+                    _summarize_title_via_antigravity_cli(
+                        {"cli_path": str(fake_agy)},
+                        user_text="TIMEOUT_TEST",
+                        timeout=0.3,
+                    )
+                )
+            after_timeout = [
+                json.loads(line)["argv"]
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertIn(["conversations", "clean", "--yes", "tmp-timeout-77"], after_timeout)
+
+            # Config & builder checks (including leftover URL without model in antigravity mode)
+            agy_cfg = ChannelNativeConfig.from_env(
+                {
+                    "WALKCODE_CHANNEL": "lark",
+                    "LARK_APP_ID": "cli_x",
+                    "LARK_APP_SECRET": "s",
+                    "WALKCODE_AGENT": "antigravity",
+                    "WALKCODE_ANTIGRAVITY_CLI_PATH": str(fake_agy),
+                    "WALKCODE_TITLE_SUMMARY": "agy",
+                    "WALKCODE_TITLE_LLM_URL": "https://leftover.example.com/v1",
+                }
+            )
+            self.assertEqual(agy_cfg.title_summary, "antigravity")
+            self.assertIsNotNone(_build_title_summarizer(agy_cfg, custom_transports=False))
+            self.assertIsNone(_build_title_summarizer(agy_cfg, custom_transports=True))
+
+        # antigravity mode rejected on non-antigravity agent
+        with self.assertRaises(ChannelConfigError):
+            ChannelNativeConfig.from_env(
+                {
+                    "WALKCODE_CHANNEL": "lark",
+                    "LARK_APP_ID": "cli_x",
+                    "LARK_APP_SECRET": "s",
+                    "WALKCODE_AGENT": "claude",
+                    "WALKCODE_TITLE_SUMMARY": "antigravity",
+                }
+            )
+        # Process matcher covers print mode AND excludes `agy server` from TUI classification
+        self.assertTrue(_command_is_antigravity_print_process("agy --model gemini-helium-low -p hello"))
+        self.assertTrue(_command_is_antigravity_print_process("agy --model gemini-helium-low -p=hello"))
+        self.assertFalse(_command_is_antigravity_tui_process("agy server run"))
+        self.assertFalse(_command_is_antigravity_tui_process("agy agentview"))
+
+        # WALKCODE_SUPPRESS_HOOKS=1 short-circuits `walkcode native hook` with fail-open JSON
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"WALKCODE_SUPPRESS_HOOKS": "1"}):
+            with mock.patch("sys.stdout", buf):
+                run_native_cli(
+                    SimpleNamespace(
+                        native_command="hook",
+                        agent="antigravity",
+                        hook_type="Stop",
+                        defer=True,
+                        gate=False,
+                    )
+                )
+        self.assertEqual(json.loads(buf.getvalue().strip()), {"decision": "allow"})
+
 
 if __name__ == "__main__":
     unittest.main()

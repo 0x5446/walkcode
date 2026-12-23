@@ -123,16 +123,20 @@ _ANTIGRAVITY_NON_TUI_SUBCOMMANDS = frozenset(
         "acp",
         "agent",
         "agents",
+        "agentview",
         "changelog",
         "conversations",
         "help",
         "install",
+        "login",
+        "logout",
         "mcp",
         "mic-serve",
         "models",
         "plugin",
         "plugins",
         "remote-control",
+        "server",
         "update",
         "usage",
     }
@@ -163,7 +167,7 @@ def _command_is_antigravity_print_process(command: str) -> bool:
     for token in parts[1:]:
         if token in {"-p", "--print", "--prompt"}:
             return True
-        if token.startswith(("--print=", "--prompt=")):
+        if token.startswith(("-p=", "--print=", "--prompt=")):
             return True
     return False
 
