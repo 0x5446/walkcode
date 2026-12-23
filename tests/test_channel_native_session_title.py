@@ -1727,6 +1727,311 @@ class AutoTitleAndSilentCommandTests(unittest.TestCase):
             {"toast": {"type": "error", "content": "⚠️ 标题不能为空"}},
         )
 
+        # Inline card_view renders into P2CardActionTriggerResponse card={"type":"raw","data":...}
+        fut_card = registry.register("ev-card")
+        res_card = asyncio.run(
+            caller(
+                "ackCallback",
+                {
+                    "event_id": "lark:ev-card",
+                    "message": "✏️ 请在卡片内输入新标题",
+                    "ok": True,
+                    "card_view": {
+                        "type": "health",
+                        "status": "idle",
+                        "title": "原标题",
+                        "session_id": "sess-1",
+                        "editing_title": True,
+                    },
+                },
+            )
+        )
+        self.assertTrue(res_card["resolved"])
+        self.assertTrue(res_card["card_resolved"])
+        resolved_payload = fut_card.result(timeout=1.0)
+        self.assertEqual(
+            resolved_payload["toast"],
+            {"type": "success", "content": "✏️ 请在卡片内输入新标题"},
+        )
+        self.assertEqual(resolved_payload["card"]["type"], "raw")
+        tags = [el.get("tag") for el in resolved_payload["card"]["data"]["elements"]]
+        self.assertIn("form", tags)
+
+        # Non-interactive card_view (degrades to post) reports card_resolved=False
+        fut_non_card = registry.register("ev-non-card")
+        res_non_card = asyncio.run(
+            caller(
+                "ackCallback",
+                {
+                    "event_id": "lark:ev-non-card",
+                    "message": "ok",
+                    "ok": True,
+                    "card_view": {"type": "text", "text": "plain text"},
+                },
+            )
+        )
+        self.assertTrue(res_non_card["resolved"])
+        self.assertFalse(res_non_card["card_resolved"])
+        self.assertNotIn("card", fut_non_card.result(timeout=1.0))
+
+        # AckRegistry TOCTOU race: resolve() wins right before discard() -> discard returns payload
+        fut_raced = registry.register("ev-raced")
+        self.assertTrue(
+            registry.resolve(
+                "ev-raced",
+                {"toast": {"type": "success", "content": "ok"}, "card": {"type": "raw", "data": {}}},
+            )
+        )
+        raced_payload = registry.discard("ev-raced", future=fut_raced)
+        self.assertIsNotNone(raced_payload)
+        self.assertIn("card", raced_payload)
+
+        # AckRegistry TOCTOU race: discard() wins before resolve() -> resolve() returns False
+        fut_timed_out = registry.register("ev-timed-out")
+        self.assertIsNone(registry.discard("ev-timed-out", future=fut_timed_out))
+        self.assertFalse(registry.resolve("ev-timed-out", {"toast": {"type": "success", "content": "late"}}))
+
+    def test_lark_inline_callback_card_updates_atomically_without_inflight_patch(self):
+        from walkcode.channel_native import InboundEvent, LarkChannelAdapter
+        from walkcode.channel_native.lark_live import AckRegistry, LarkLiveCaller
+
+        clock = _Clock()
+        registry = AckRegistry()
+        transport_ops = []
+
+        def _transport(op):
+            transport_ops.append(dict(op))
+            return {"ok": True, "data": {"message_id": f"om_sent_{len(transport_ops)}"}}
+
+        caller = LarkLiveCaller(_transport, ack_registry=registry)
+        channel = LarkChannelAdapter(LarkBotApi(caller=caller))
+        saved = []
+        orchestrator = Orchestrator(
+            sessions=SessionRegistry(now=clock),
+            interactions=InteractionStore(now=clock),
+            outbox=DurableOutbox(now=clock),
+            channels={"lark": channel},
+            transports={"antigravity_acp": FakeAgentTransport("antigravity_acp", _transport_caps())},
+            on_state_changed=lambda: saved.append(True),
+            now=clock,
+        )
+        binding = ChannelBinding(
+            channel_kind="lark",
+            account_id="bot",
+            chat_id="oc_1",
+            thread_id="om_root_1",
+            root_message_id="om_root_1",
+            health_message_id="om_root_1",
+            capabilities={"status_card": True},
+        )
+        session = asyncio.run(
+            orchestrator.start_session(
+                binding, "antigravity_acp", "/tmp", ActorRef("lark", "ou_1", "User")
+            )
+        )
+        session.cached_title = "初始标题"
+        session.title_source = "llm_summary"
+        child_id = "om_status_1"
+        orchestrator.register_status_card_message(session, child_id)
+        transport_ops.clear()
+
+        # 1. edit_title on child /status card: returns form inline via AckRegistry, ZERO PATCH!
+        fut_open = registry.register("ev-open-child")
+        ev_open = InboundEvent(
+            event_id="lark:ev-open-child",
+            channel_kind="lark",
+            account_id="bot",
+            chat_id="oc_1",
+            thread_id=child_id,
+            message_id=child_id,
+            root_message_id=child_id,
+            sender_id="ou_1",
+            sender_display="",
+            text="",
+            callback={
+                "token": "",
+                "action": "edit_title",
+                "data": "edit_title",
+                "value": {"action": "edit_title", "session_id": session.session_id},
+                "form": {},
+            },
+        )
+        res_open = asyncio.run(
+            orchestrator.handle_inbound_event(
+                ev_open, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertTrue(res_open.accepted)
+        self.assertEqual(transport_ops, [])
+        open_resp = fut_open.result(timeout=1.0)
+        self.assertEqual(open_resp["toast"]["content"], "✏️ 请在卡片内输入新标题")
+        self.assertEqual(open_resp["card"]["type"], "raw")
+        self.assertIn("form", [el.get("tag") for el in open_resp["card"]["data"]["elements"]])
+
+        # 2. save_title on child /status card: PATCHes ONLY root_message_id; child collapses inline!
+        fut_save = registry.register("ev-save-child")
+        ev_save = InboundEvent(
+            event_id="lark:ev-save-child",
+            channel_kind="lark",
+            account_id="bot",
+            chat_id="oc_1",
+            thread_id=child_id,
+            message_id=child_id,
+            root_message_id=child_id,
+            sender_id="ou_1",
+            sender_display="",
+            text="",
+            callback={
+                "token": "",
+                "action": "save_title",
+                "data": "save_title",
+                "value": {"action": "save_title", "session_id": session.session_id},
+                "form": {"title": "新标题A"},
+            },
+        )
+        res_save = asyncio.run(
+            orchestrator.handle_inbound_event(
+                ev_save, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertTrue(res_save.accepted)
+        self.assertEqual(session.cached_title, "新标题A")
+        self.assertEqual(session.title_source, "user_custom")
+        self.assertEqual([op["message_id"] for op in transport_ops], ["om_root_1"])
+        save_resp = fut_save.result(timeout=1.0)
+        self.assertEqual(save_resp["card"]["data"]["header"]["title"]["content"], "新标题A")
+        self.assertNotIn("form", [el.get("tag") for el in save_resp["card"]["data"]["elements"]])
+
+        # 3. edit_title + save_title on root card: BOTH inline via AckRegistry, ZERO PATCH!
+        transport_ops.clear()
+        fut_root_open = registry.register("ev-root-open")
+        ev_root_open = InboundEvent(
+            event_id="lark:ev-root-open",
+            channel_kind="lark",
+            account_id="bot",
+            chat_id="oc_1",
+            thread_id="om_root_1",
+            message_id="om_root_1",
+            root_message_id="om_root_1",
+            sender_id="ou_1",
+            sender_display="",
+            text="",
+            callback={
+                "token": "",
+                "action": "edit_title",
+                "data": "edit_title",
+                "value": {"action": "edit_title", "session_id": session.session_id},
+                "form": {},
+            },
+        )
+        self.assertTrue(
+            asyncio.run(
+                orchestrator.handle_inbound_event(
+                    ev_root_open, agent_transport_kind="antigravity_acp", cwd="/tmp"
+                )
+            ).accepted
+        )
+        self.assertEqual(transport_ops, [])
+        self.assertTrue(orchestrator._is_title_editing(session.session_id))
+        self.assertIn(
+            "form",
+            [el.get("tag") for el in fut_root_open.result(timeout=1.0)["card"]["data"]["elements"]],
+        )
+
+        fut_root_save = registry.register("ev-root-save")
+        ev_root_save = InboundEvent(
+            event_id="lark:ev-root-save",
+            channel_kind="lark",
+            account_id="bot",
+            chat_id="oc_1",
+            thread_id="om_root_1",
+            message_id="om_root_1",
+            root_message_id="om_root_1",
+            sender_id="ou_1",
+            sender_display="",
+            text="",
+            callback={
+                "token": "",
+                "action": "save_title",
+                "data": "save_title",
+                "value": {"action": "save_title", "session_id": session.session_id},
+                "form": {"title": "新标题B"},
+            },
+        )
+        self.assertTrue(
+            asyncio.run(
+                orchestrator.handle_inbound_event(
+                    ev_root_save, agent_transport_kind="antigravity_acp", cwd="/tmp"
+                )
+            ).accepted
+        )
+        self.assertEqual(transport_ops, [])
+        self.assertEqual(session.cached_title, "新标题B")
+        self.assertFalse(orchestrator._is_title_editing(session.session_id))
+        root_save_resp = fut_root_save.result(timeout=1.0)
+        self.assertEqual(root_save_resp["card"]["data"]["header"]["title"]["content"], "新标题B")
+
+        # 4. Timeout fallback: when AckRegistry future is already gone, falls back to PATCH cleanly
+        transport_ops.clear()
+        ev_timeout_open = InboundEvent(
+            event_id="lark:ev-already-timed-out",
+            channel_kind="lark",
+            account_id="bot",
+            chat_id="oc_1",
+            thread_id=child_id,
+            message_id=child_id,
+            root_message_id=child_id,
+            sender_id="ou_1",
+            sender_display="",
+            text="",
+            callback={
+                "token": "",
+                "action": "edit_title",
+                "data": "edit_title",
+                "value": {"action": "edit_title", "session_id": session.session_id},
+                "form": {},
+            },
+        )
+        self.assertTrue(
+            asyncio.run(
+                orchestrator.handle_inbound_event(
+                    ev_timeout_open, agent_transport_kind="antigravity_acp", cwd="/tmp"
+                )
+            ).accepted
+        )
+        self.assertEqual([op["kind"] for op in transport_ops], ["patch"])
+        self.assertEqual([op["message_id"] for op in transport_ops], [child_id])
+
+        # 5. Empty message_id must fail closed (never misclassified as root card)
+        transport_ops.clear()
+        ev_empty_mid = InboundEvent(
+            event_id="lark:ev-empty-mid",
+            channel_kind="lark",
+            account_id="bot",
+            chat_id="oc_1",
+            thread_id="",
+            message_id="",
+            root_message_id="",
+            sender_id="ou_1",
+            sender_display="",
+            text="",
+            callback={
+                "token": "",
+                "action": "save_title",
+                "data": "save_title",
+                "value": {"action": "save_title", "session_id": session.session_id},
+                "form": {"title": "不应生效"},
+            },
+        )
+        res_empty = asyncio.run(
+            orchestrator.handle_inbound_event(
+                ev_empty_mid, agent_transport_kind="antigravity_acp", cwd="/tmp"
+            )
+        )
+        self.assertFalse(res_empty.accepted)
+        self.assertEqual(session.cached_title, "新标题B")
+        self.assertEqual(transport_ops, [])
+
     def test_antigravity_acp_session_info_update_emits_session_title(self):
         from walkcode.channel_native.antigravity_transport import AntigravityAcpTransport
 

@@ -199,6 +199,10 @@ class ChannelCapabilities:
     attachment_download: bool
     # One session per reply thread, rooted on a status card (ADR 0044/0070).
     topic_sessions: bool = False
+    # Card callbacks can atomically replace the clicked card inside the
+    # callback response (e.g. Feishu P2CardActionTriggerResponse.card),
+    # avoiding in-flight message PATCHes that Feishu discards on callback commit.
+    inline_callback_card: bool = False
 
 
 @dataclass

@@ -198,14 +198,41 @@ class AckRegistry:
             key = key[len("lark:"):]
         with self._lock:
             future = self._futures.pop(key, None)
-        if future is None or future.done():
-            return False
-        future.set_result(value)
-        return True
+            if future is None or future.done():
+                return False
+            future.set_result(value)
+            return True
 
-    def discard(self, event_id: str) -> None:
+    def discard(
+        self,
+        event_id: str,
+        *,
+        future: concurrent.futures.Future | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically retire a timed-out callback future.
+
+        If ``resolve()`` won the race right before timeout handling acquired
+        the lock, returns the already-resolved response so ``on_card_action``
+        still delivers the inline card to Feishu instead of dropping it.
+        Otherwise cancels the future so any later ``resolve()`` returns False
+        and triggers the post-timeout PATCH fallback.
+        """
+        key = str(event_id)
+        if key.startswith("lark:"):
+            key = key[len("lark:"):]
         with self._lock:
-            self._futures.pop(str(event_id), None)
+            stored = self._futures.get(key)
+            if stored is not None and (future is None or stored is future):
+                del self._futures[key]
+            target = future if future is not None else stored
+            if target is not None:
+                if target.done():
+                    if not target.cancelled() and target.exception() is None:
+                        result = target.result()
+                        return result if isinstance(result, dict) else None
+                else:
+                    target.cancel()
+        return None
 
 
 class LarkLiveCaller:
@@ -226,11 +253,25 @@ class LarkLiveCaller:
             if self._ack_registry is not None:
                 toast_content = str(payload.get("message", "") or "✅ 已收到，正在处理")
                 toast_type = "success" if payload.get("ok", True) else "error"
+                response: dict[str, Any] = {
+                    "toast": {"type": toast_type, "content": toast_content}
+                }
+                card_view = payload.get("card_view")
+                if isinstance(card_view, dict) and card_view:
+                    rendered = render_lark_message(card_view)
+                    if rendered.get("msg_type") == "interactive" and isinstance(
+                        rendered.get("content"), dict
+                    ):
+                        response["card"] = {"type": "raw", "data": rendered["content"]}
                 resolved = self._ack_registry.resolve(
                     str(payload.get("event_id", "")),
-                    {"toast": {"type": toast_type, "content": toast_content}},
+                    response,
                 )
-            return {"ok": True, "resolved": resolved}
+            return {
+                "ok": True,
+                "resolved": resolved,
+                "card_resolved": bool(resolved and "card" in response),
+            }
         operation = build_operation(method, payload)
         return await asyncio.to_thread(self._transport, operation)
 
@@ -586,7 +627,9 @@ class LarkIngressBridge:
         try:
             return future.result(timeout=self.ack_timeout)
         except concurrent.futures.TimeoutError:
-            self.ack_registry.discard(event_id)
+            raced = self.ack_registry.discard(event_id, future=future)
+            if raced is not None:
+                return raced
             return {"toast": {"type": "info", "content": "正在处理…"}}
 
     def start(self) -> None:
