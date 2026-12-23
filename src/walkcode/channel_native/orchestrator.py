@@ -279,7 +279,8 @@ class ChannelAdapter(Protocol):
         *,
         message: str = "",
         ok: bool = True,
-    ) -> None: ...
+        card_view: dict[str, Any] | None = None,
+    ) -> Any: ...
 
     async def download_attachment(self, attachment: AttachmentRef) -> AttachmentRef: ...
 
@@ -2380,14 +2381,21 @@ class Orchestrator:
         *,
         message: str = "",
         ok: bool = True,
-    ) -> None:
+        card_view: dict[str, Any] | None = None,
+    ) -> bool:
         channel = self.channels.get(inbound.channel_kind)
         if channel is None or not channel.capabilities().private_callback_ack:
-            return
+            return False
+        if card_view is not None and channel.capabilities().inline_callback_card:
+            res = await channel.ack_callback(
+                inbound, message=message, ok=ok, card_view=card_view
+            )
+            return bool(res)
         if message or not ok:
             await channel.ack_callback(inbound, message=message, ok=ok)
         else:
             await channel.ack_callback(inbound)
+        return False
 
     def resolve_session_for_title_action(
         self,
@@ -2484,6 +2492,13 @@ class Orchestrator:
     ) -> SubmitResult:
         toast_message = "✅ 已收到，正在处理"
         toast_ok = True
+        acked = False
+        channel = self.channels.get(inbound.channel_kind)
+        supports_inline_card = bool(
+            channel is not None
+            and channel.capabilities().private_callback_ack
+            and channel.capabilities().inline_callback_card
+        )
         try:
             session = self.resolve_session_for_title_action(inbound, is_card_callback=True)
             if session is None:
@@ -2500,10 +2515,12 @@ class Orchestrator:
                 return SubmitResult(False, authz_result.reason)
             binding = session.channel_binding
             root_msg_id = str(binding.root_message_id or "") if binding is not None else ""
-            clicked_msg_id = str(inbound.message_id or "")
-            is_child_status_card = bool(
-                clicked_msg_id and root_msg_id and clicked_msg_id != root_msg_id
-            )
+            clicked_msg_id = str(inbound.message_id or "").strip()
+            if not clicked_msg_id:
+                toast_message = "该卡片不支持修改标题"
+                toast_ok = False
+                return SubmitResult(False, BlockedReason.INVALID_TOKEN)
+            is_child_status_card = bool(root_msg_id and clicked_msg_id != root_msg_id)
             if is_child_status_card and not self._is_tracked_child_status_card(
                 session, clicked_msg_id
             ):
@@ -2515,51 +2532,77 @@ class Orchestrator:
                     toast_message = "该话题根卡片不支持原地修改"
                     toast_ok = False
                     return SubmitResult(False, "root_card_uneditable")
-                if is_child_status_card:
-                    patched, err = await self._patch_status_card_message(
-                        session,
-                        clicked_msg_id,
-                        editing_title=True,
-                        is_root=False,
-                    )
-                    if not patched:
-                        toast_message = err or "无法展开标题编辑框"
-                        toast_ok = False
-                        return SubmitResult(False, "root_card_uneditable")
-                    toast_message = "✏️ 请在卡片内输入新标题"
-                    return SubmitResult(True, "title_edit_opened")
-                self._title_edit_sessions[session.session_id] = (
-                    self._now() + TITLE_EDIT_TTL_SECONDS
+                edit_view = self._build_status_card_view(
+                    session, include_title_edit=True, editing_title=True
                 )
-                self._status_card_fingerprints.pop(session.session_id, None)
-                patched, err = await self._patch_root_status_card_in_place(
-                    session, editing_title=True
+                if not is_child_status_card:
+                    self._title_edit_sessions[session.session_id] = (
+                        self._now() + TITLE_EDIT_TTL_SECONDS
+                    )
+                    self._status_card_fingerprints.pop(session.session_id, None)
+                if supports_inline_card:
+                    try:
+                        inline_updated = await self._ack_callback_event(
+                            inbound,
+                            message="✏️ 请在卡片内输入新标题",
+                            ok=True,
+                            card_view=edit_view,
+                        )
+                    except BaseException:
+                        if not is_child_status_card:
+                            self._title_edit_sessions.pop(session.session_id, None)
+                        raise
+                    acked = True
+                    if inline_updated:
+                        if not is_child_status_card and binding is not None:
+                            binding.capabilities.pop("root_card_edit_failures", None)
+                        return SubmitResult(True, "title_edit_opened")
+                patched, err = await self._patch_status_card_message(
+                    session,
+                    clicked_msg_id if is_child_status_card else root_msg_id,
+                    editing_title=True,
+                    is_root=not is_child_status_card,
                 )
                 if not patched:
-                    self._title_edit_sessions.pop(session.session_id, None)
+                    if not is_child_status_card:
+                        self._title_edit_sessions.pop(session.session_id, None)
                     toast_message = err or "无法展开标题编辑框"
                     toast_ok = False
                     return SubmitResult(False, "root_card_uneditable")
                 toast_message = "✏️ 请在卡片内输入新标题"
                 return SubmitResult(True, "title_edit_opened")
             if action == "cancel_edit_title":
-                if is_child_status_card:
-                    patched, err = await self._patch_status_card_message(
-                        session,
-                        clicked_msg_id,
-                        editing_title=False,
-                        is_root=False,
+                if not is_child_status_card:
+                    self._title_edit_sessions.pop(session.session_id, None)
+                    self._status_card_fingerprints.pop(session.session_id, None)
+                normal_view = self._build_status_card_view(
+                    session, include_title_edit=True, editing_title=False
+                )
+                if supports_inline_card:
+                    inline_updated = await self._ack_callback_event(
+                        inbound,
+                        message="已取消",
+                        ok=True,
+                        card_view=normal_view,
                     )
-                    if not patched:
-                        toast_message = err or "还原卡片失败"
-                        toast_ok = False
-                        return SubmitResult(False, "root_card_uneditable")
-                    toast_message = "已取消"
-                    return SubmitResult(True, "title_edit_cancelled")
-                self._title_edit_sessions.pop(session.session_id, None)
-                self._status_card_fingerprints.pop(session.session_id, None)
-                patched, err = await self._patch_root_status_card_in_place(
-                    session, editing_title=False
+                    acked = True
+                    if inline_updated:
+                        if (
+                            not is_child_status_card
+                            and binding is not None
+                            and self._session_has_editable_root_card(session)
+                        ):
+                            binding.capabilities.pop("root_card_edit_failures", None)
+                            self._status_card_fingerprints[session.session_id] = (
+                                root_msg_id,
+                                self._status_card_fingerprint(normal_view),
+                            )
+                        return SubmitResult(True, "title_edit_cancelled")
+                patched, err = await self._patch_status_card_message(
+                    session,
+                    clicked_msg_id if is_child_status_card else root_msg_id,
+                    editing_title=False,
+                    is_root=not is_child_status_card,
                 )
                 if not patched:
                     toast_message = err or "还原卡片失败"
@@ -2579,8 +2622,64 @@ class Orchestrator:
                     toast_message = "⚠️ 标题不能为空"
                     toast_ok = False
                     return SubmitResult(False, "empty_title")
+                if not is_child_status_card and supports_inline_card:
+                    if not self._session_has_editable_root_card(session) or binding is None:
+                        toast_message = "该话题没有可编辑的机器人根卡片"
+                        toast_ok = False
+                        return SubmitResult(False, "root_card_uneditable")
+                    prev_title = session.cached_title
+                    prev_source = session.title_source
+                    prev_refreshed_at = session.title_refreshed_at
+                    session.cached_title = cleaned
+                    session.title_source = "user_custom"
+                    session.title_refreshed_at = self._now()
+                    try:
+                        updated_root_view = self._build_status_card_view(
+                            session, include_title_edit=True, editing_title=False
+                        )
+                        inline_updated = await self._ack_callback_event(
+                            inbound,
+                            message="✅ 标题已更新",
+                            ok=True,
+                            card_view=updated_root_view,
+                        )
+                    except BaseException:
+                        session.cached_title = prev_title
+                        session.title_source = prev_source
+                        session.title_refreshed_at = prev_refreshed_at
+                        raise
+                    acked = True
+                    if inline_updated:
+                        self._title_edit_sessions.pop(session.session_id, None)
+                        binding.capabilities.pop("root_card_edit_failures", None)
+                        self._status_card_fingerprints[session.session_id] = (
+                            root_msg_id,
+                            self._status_card_fingerprint(updated_root_view),
+                        )
+                        self._notify_state_changed()
+                        return SubmitResult(True, "title_updated")
+                    # Callback timed out or channel did not resolve inline card:
+                    # restore and fall back to PATCH now that callback is over.
+                    session.cached_title = prev_title
+                    session.title_source = prev_source
+                    session.title_refreshed_at = prev_refreshed_at
+                    ok, reason, msg = await self.set_user_custom_title(session, cleaned)
+                    return SubmitResult(ok, reason)
                 ok, reason, msg = await self.set_user_custom_title(session, cleaned)
                 if ok and is_child_status_card:
+                    collapsed_view = self._build_status_card_view(
+                        session, include_title_edit=True, editing_title=False
+                    )
+                    if supports_inline_card:
+                        inline_updated = await self._ack_callback_event(
+                            inbound,
+                            message=msg,
+                            ok=True,
+                            card_view=collapsed_view,
+                        )
+                        acked = True
+                        if inline_updated:
+                            return SubmitResult(True, reason)
                     # Also collapse the /status card right in front of the user
                     # with the newly saved title (best-effort; root already saved).
                     child_ok, child_err = await self._patch_status_card_message(
@@ -2607,12 +2706,13 @@ class Orchestrator:
             toast_ok = False
             raise
         finally:
-            try:
-                await self._ack_callback_event(
-                    inbound, message=toast_message, ok=toast_ok
-                )
-            except Exception:
-                pass
+            if not acked:
+                try:
+                    await self._ack_callback_event(
+                        inbound, message=toast_message, ok=toast_ok
+                    )
+                except Exception:
+                    pass
 
     async def _flip_decided_card(
         self,

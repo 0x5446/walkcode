@@ -92,11 +92,14 @@ class FakeChannelAdapter:
         *,
         message: str = "",
         ok: bool = True,
-    ) -> None:
+        card_view: dict[str, Any] | None = None,
+    ) -> bool:
         self.acknowledged_callbacks.append(inbound.event_id)
-        self.acknowledged_callback_details.append(
-            {"event_id": inbound.event_id, "message": message, "ok": ok}
-        )
+        detail: dict[str, Any] = {"event_id": inbound.event_id, "message": message, "ok": ok}
+        if card_view is not None:
+            detail["card_view"] = dict(card_view)
+        self.acknowledged_callback_details.append(detail)
+        return bool(card_view is not None and self._capabilities.inline_callback_card)
 
     async def download_attachment(self, attachment: AttachmentRef) -> AttachmentRef:
         self.downloaded_attachments.append(attachment.source_id)

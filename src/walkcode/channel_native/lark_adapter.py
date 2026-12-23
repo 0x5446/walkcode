@@ -51,6 +51,7 @@ class LarkChannelAdapter:
             private_callback_ack=True,
             attachment_download=True,
             topic_sessions=True,
+            inline_callback_card=True,
         )
 
     def capabilities(self) -> ChannelCapabilities:
@@ -223,7 +224,8 @@ class LarkChannelAdapter:
         *,
         message: str = "",
         ok: bool = True,
-    ) -> None:
+        card_view: dict[str, Any] | None = None,
+    ) -> bool:
         payload: dict[str, Any] = {
             "event_id": inbound.event_id,
             "message_id": inbound.message_id,
@@ -233,7 +235,14 @@ class LarkChannelAdapter:
             payload["message"] = message
         if not ok:
             payload["ok"] = False
-        await self.api.call("ackCallback", payload)
+        if card_view is not None:
+            payload["card_view"] = dict(card_view)
+        result = await self.api.call("ackCallback", payload)
+        if card_view is None or not isinstance(result, dict):
+            return False
+        if "card_resolved" in result:
+            return bool(result.get("card_resolved"))
+        return bool(result.get("resolved"))
 
     async def download_attachment(self, attachment: AttachmentRef) -> AttachmentRef:
         resource_type = "image" if attachment.mime.startswith("image/") else "file"
