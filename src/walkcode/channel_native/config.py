@@ -61,8 +61,10 @@ class ChannelNativeConfig:
     # terminal-approved tools never spam the channel.
     tui_prompt_notify_delay: float = 2.5
     # Automatic concise thread title summarization:
-    #   auto (default): use native agent titles, plus HTTP LLM when configured
+    #   auto (default): HTTP LLM if configured, else `agy -p` + immediate clean
+    #     for Antigravity, plus native agent titles for all agents
     #   http: require HTTP OpenAI-compatible summarizer
+    #   antigravity: run `agy -p --model gemini-helium-low` + clean (antigravity only)
     #   claude: opt in to one-shot `claude -p --model haiku --no-session-persistence`
     #   off: disable async LLM title summarization
     title_summary: str = "auto"
@@ -136,11 +138,11 @@ class ChannelNativeConfig:
                 )
             tui_prompt_notify_delay = parsed_delay
         title_summary_raw = str(source.get("WALKCODE_TITLE_SUMMARY") or "").strip().lower()
-        title_summary = title_summary_raw or "auto"
-        if title_summary not in {"auto", "off", "http", "claude"}:
+        title_summary = "antigravity" if title_summary_raw == "agy" else (title_summary_raw or "auto")
+        if title_summary not in {"auto", "off", "http", "claude", "antigravity"}:
             raise ChannelConfigError(
                 f"invalid WALKCODE_TITLE_SUMMARY: {title_summary_raw}; "
-                "use auto, off, http, or claude"
+                "use auto, off, http, claude, or antigravity"
             )
         title_llm_url = str(source.get("WALKCODE_TITLE_LLM_URL") or "").strip()
         if title_llm_url:
@@ -152,7 +154,7 @@ class ChannelNativeConfig:
                 )
         title_llm_api_key = str(source.get("WALKCODE_TITLE_LLM_API_KEY") or "").strip()
         title_llm_model = str(source.get("WALKCODE_TITLE_LLM_MODEL") or "").strip()
-        if title_summary != "off" and title_llm_url and not title_llm_model:
+        if title_summary in {"auto", "http"} and title_llm_url and not title_llm_model:
             raise ChannelConfigError(
                 "WALKCODE_TITLE_LLM_MODEL is required when WALKCODE_TITLE_LLM_URL is set"
             )
@@ -163,6 +165,10 @@ class ChannelNativeConfig:
         if title_summary == "claude" and agent != "claude":
             raise ChannelConfigError(
                 "WALKCODE_TITLE_SUMMARY=claude is only supported when WALKCODE_AGENT=claude"
+            )
+        if title_summary == "antigravity" and agent != "antigravity":
+            raise ChannelConfigError(
+                "WALKCODE_TITLE_SUMMARY=antigravity is only supported when WALKCODE_AGENT=antigravity"
             )
         return cls(
             channel=channel,

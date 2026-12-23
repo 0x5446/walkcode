@@ -168,7 +168,11 @@ TUI hooks (`Stop` / `UserPromptSubmit`), structured turn completions
 from Antigravity ACP `session_info_update`, Antigravity TUI local RPC
 `GetAllCascadeTrajectories` `summary`, and Codex `thread/name/updated`), and an
 optional non-blocking background LLM summarizer (`WALKCODE_TITLE_SUMMARY` /
-`WALKCODE_TITLE_LLM_*`). On the codex JSON-RPC shape the completion
+`WALKCODE_TITLE_LLM_*`: OpenAI-compatible HTTP endpoint when configured, or
+under `WALKCODE_AGENT=antigravity` an automatic one-shot
+`agy -p --model gemini-helium-low` followed immediately by
+`agy conversations clean --yes <id>` so history stays clean; explicit opt-in
+`claude -p --model haiku --no-session-persistence` for Claude). On the codex JSON-RPC shape the completion
 notification carries no assistant text, so the drain loop accumulates
 `item/agentMessage/delta` text as fallback material.
 
