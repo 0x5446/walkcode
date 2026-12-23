@@ -1745,6 +1745,88 @@ class Orchestrator:
             view["editing_title"] = True
         return view
 
+    @staticmethod
+    def register_status_card_message(session: Session, message_id: str) -> None:
+        """Record a child ``/status`` card id so its inline title-edit callbacks are allowlisted."""
+        mid = str(message_id or "").strip()
+        binding = session.channel_binding
+        if not mid or binding is None or mid == str(binding.root_message_id or ""):
+            return
+        tracked = binding.capabilities.get("status_card_message_ids")
+        items = [str(x) for x in tracked if str(x)] if isinstance(tracked, list) else []
+        if mid in items:
+            items.remove(mid)
+        items.append(mid)
+        binding.capabilities["status_card_message_ids"] = items[-16:]
+
+    @staticmethod
+    def _is_tracked_child_status_card(session: Session, message_id: str) -> bool:
+        mid = str(message_id or "").strip()
+        binding = session.channel_binding
+        if not mid or binding is None:
+            return False
+        tracked = binding.capabilities.get("status_card_message_ids")
+        return isinstance(tracked, list) and mid in tracked
+
+    async def _patch_status_card_message(
+        self,
+        session: Session,
+        message_id: str,
+        *,
+        editing_title: bool = False,
+        is_root: bool = False,
+    ) -> tuple[bool, str]:
+        """Patch a specific status card message (root or child /status card) in place."""
+        binding = session.channel_binding
+        if binding is None or not message_id:
+            return False, "该话题没有可编辑的状态卡片"
+        if is_root and not self._session_has_editable_root_card(session):
+            return False, "该话题没有可编辑的机器人根卡片"
+        channel = self.channels.get(binding.channel_kind)
+        if channel is None or not channel.capabilities().editable_message:
+            return False, "当前通道不支持原地修改卡片"
+        view = self._build_status_card_view(
+            session,
+            include_title_edit=True,
+            editing_title=editing_title,
+        )
+        target_id = str(message_id)
+        try:
+            edited = await channel.edit_view(binding, target_id, view)
+        except PermanentDeliveryError as exc:
+            _log_degrade(
+                "root_title_edit_failed" if is_root else "status_card_title_edit_failed",
+                session_id=session.session_id,
+                message_id=target_id,
+                permanent=True,
+                error=exc,
+            )
+            return (
+                False,
+                f"{'根卡片' if is_root else '卡片'}无法修改（可能已超过平台编辑时限或被删除）：{exc}",
+            )
+        except Exception as exc:
+            _log_degrade(
+                "root_title_edit_failed" if is_root else "status_card_title_edit_failed",
+                session_id=session.session_id,
+                message_id=target_id,
+                permanent=False,
+                error=exc,
+            )
+            return False, f"修改卡片失败：{exc}"
+        if not edited:
+            return False, "修改卡片被通道拒绝"
+        if is_root:
+            binding.capabilities.pop("root_card_edit_failures", None)
+            if editing_title:
+                # Invalidate the cached normal fingerprint so Cancel / unchanged
+                # Save / TTL expiry will always repaint back to normal mode.
+                self._status_card_fingerprints.pop(session.session_id, None)
+            else:
+                fingerprint = self._status_card_fingerprint(view)
+                self._status_card_fingerprints[session.session_id] = (target_id, fingerprint)
+        return True, ""
+
     async def _patch_root_status_card_in_place(
         self,
         session: Session,
@@ -1760,46 +1842,12 @@ class Orchestrator:
         binding = session.channel_binding
         if not self._session_has_editable_root_card(session) or binding is None:
             return False, "该话题没有可编辑的机器人根卡片"
-        channel = self.channels.get(binding.channel_kind)
-        if channel is None or not channel.capabilities().editable_message:
-            return False, "当前通道不支持原地修改根卡片"
-        view = self._build_status_card_view(
+        return await self._patch_status_card_message(
             session,
-            include_title_edit=True,
+            str(binding.root_message_id),
             editing_title=editing_title,
+            is_root=True,
         )
-        root_id = str(binding.root_message_id)
-        try:
-            edited = await channel.edit_view(binding, root_id, view)
-        except PermanentDeliveryError as exc:
-            _log_degrade(
-                "root_title_edit_failed",
-                session_id=session.session_id,
-                message_id=root_id,
-                permanent=True,
-                error=exc,
-            )
-            return False, f"根卡片无法修改（可能已超过平台编辑时限或被删除）：{exc}"
-        except Exception as exc:
-            _log_degrade(
-                "root_title_edit_failed",
-                session_id=session.session_id,
-                message_id=root_id,
-                permanent=False,
-                error=exc,
-            )
-            return False, f"修改根卡片失败：{exc}"
-        if not edited:
-            return False, "修改根卡片被通道拒绝"
-        binding.capabilities.pop("root_card_edit_failures", None)
-        if editing_title:
-            # Invalidate the cached normal fingerprint so Cancel / unchanged
-            # Save / TTL expiry will always repaint back to normal mode.
-            self._status_card_fingerprints.pop(session.session_id, None)
-        else:
-            fingerprint = self._status_card_fingerprint(view)
-            self._status_card_fingerprints[session.session_id] = (root_id, fingerprint)
-        return True, ""
 
     async def set_user_custom_title(
         self,
@@ -2038,7 +2086,13 @@ class Orchestrator:
                 self.channels.get(binding.channel_kind) if binding is not None else None
             )
             if channel is not None and channel.capabilities().editable_message:
-                actions.append({"action": "edit_title", "label": "✏️ 改标题"})
+                actions.append(
+                    {
+                        "action": "edit_title",
+                        "label": "✏️ 改标题",
+                        "session_id": session.session_id,
+                    }
+                )
         return actions
 
     def _authorize_session_control(
@@ -2347,6 +2401,28 @@ class Orchestrator:
         even when ``thread_id != root_message_id``, preferring active sessions
         first and otherwise the most recently updated stopped session.
         """
+        if is_card_callback:
+            cb_value = (inbound.callback or {}).get("value")
+            explicit_sid = (
+                str(cb_value.get("session_id", "") or "").strip()
+                if isinstance(cb_value, dict)
+                else ""
+            )
+            if explicit_sid:
+                try:
+                    direct = self.sessions.get(explicit_sid)
+                except KeyError:
+                    return None
+                if direct is None or direct.channel_binding is None:
+                    return None
+                b = direct.channel_binding
+                if (b.channel_kind, b.account_id, b.chat_id) != (
+                    inbound.channel_kind,
+                    inbound.account_id,
+                    inbound.chat_id,
+                ):
+                    return None
+                return direct
         exact_id = self.sessions.resolve_binding(inbound.binding_key())
         if exact_id:
             try:
@@ -2422,11 +2498,36 @@ class Orchestrator:
                 toast_message = "无权限修改该话题标题"
                 toast_ok = False
                 return SubmitResult(False, authz_result.reason)
+            binding = session.channel_binding
+            root_msg_id = str(binding.root_message_id or "") if binding is not None else ""
+            clicked_msg_id = str(inbound.message_id or "")
+            is_child_status_card = bool(
+                clicked_msg_id and root_msg_id and clicked_msg_id != root_msg_id
+            )
+            if is_child_status_card and not self._is_tracked_child_status_card(
+                session, clicked_msg_id
+            ):
+                toast_message = "该卡片不支持修改标题"
+                toast_ok = False
+                return SubmitResult(False, BlockedReason.INVALID_TOKEN)
             if action == "edit_title":
                 if not self._session_has_editable_root_card(session):
                     toast_message = "该话题根卡片不支持原地修改"
                     toast_ok = False
                     return SubmitResult(False, "root_card_uneditable")
+                if is_child_status_card:
+                    patched, err = await self._patch_status_card_message(
+                        session,
+                        clicked_msg_id,
+                        editing_title=True,
+                        is_root=False,
+                    )
+                    if not patched:
+                        toast_message = err or "无法展开标题编辑框"
+                        toast_ok = False
+                        return SubmitResult(False, "root_card_uneditable")
+                    toast_message = "✏️ 请在卡片内输入新标题"
+                    return SubmitResult(True, "title_edit_opened")
                 self._title_edit_sessions[session.session_id] = (
                     self._now() + TITLE_EDIT_TTL_SECONDS
                 )
@@ -2442,6 +2543,19 @@ class Orchestrator:
                 toast_message = "✏️ 请在卡片内输入新标题"
                 return SubmitResult(True, "title_edit_opened")
             if action == "cancel_edit_title":
+                if is_child_status_card:
+                    patched, err = await self._patch_status_card_message(
+                        session,
+                        clicked_msg_id,
+                        editing_title=False,
+                        is_root=False,
+                    )
+                    if not patched:
+                        toast_message = err or "还原卡片失败"
+                        toast_ok = False
+                        return SubmitResult(False, "root_card_uneditable")
+                    toast_message = "已取消"
+                    return SubmitResult(True, "title_edit_cancelled")
                 self._title_edit_sessions.pop(session.session_id, None)
                 self._status_card_fingerprints.pop(session.session_id, None)
                 patched, err = await self._patch_root_status_card_in_place(
@@ -2466,6 +2580,22 @@ class Orchestrator:
                     toast_ok = False
                     return SubmitResult(False, "empty_title")
                 ok, reason, msg = await self.set_user_custom_title(session, cleaned)
+                if ok and is_child_status_card:
+                    # Also collapse the /status card right in front of the user
+                    # with the newly saved title (best-effort; root already saved).
+                    child_ok, child_err = await self._patch_status_card_message(
+                        session,
+                        clicked_msg_id,
+                        editing_title=False,
+                        is_root=False,
+                    )
+                    if not child_ok:
+                        _log_degrade(
+                            "status_card_title_collapse_failed",
+                            session_id=session.session_id,
+                            message_id=clicked_msg_id,
+                            error=child_err,
+                        )
                 toast_message = msg
                 toast_ok = ok
                 return SubmitResult(ok, reason)
